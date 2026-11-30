@@ -9,7 +9,13 @@
 //! Se aplica a lo que entra por el micrófono, así que lo que te escuchas y lo que se graba suenan igual.
 //! El retraso se descuenta de la toma al terminar de grabar.
 
+#[cfg(not(target_os = "android"))]
 use dfn3_rs::{Denoiser, ALGORITHM_DELAY, FRAME_SIZE, SAMPLE_RATE};
+// en el teléfono solo está el motor para cantar (DeepFilterNet no se arma para Android)
+#[cfg(target_os = "android")]
+const FRAME_SIZE: usize = 480;
+#[cfg(target_os = "android")]
+const SAMPLE_RATE: usize = 48_000;
 use realfft::num_complex::Complex32;
 use realfft::{RealFftPlanner, RealToComplex, ComplexToReal};
 use std::sync::Arc;
@@ -23,20 +29,30 @@ pub struct RuidoVivo {
 
 enum Motor {
     Canto(Box<Canto>),
+    #[cfg(not(target_os = "android"))]
     Habla(Box<Habla>),
 }
 
 impl RuidoVivo {
     /// `sr`: frecuencia del micrófono; `intensidad`: 0..1 (1 = «Solo mi voz»); `canto`: motor para cantar.
     pub fn new(sr: u32, intensidad: f32, canto: bool) -> Self {
+        #[cfg(target_os = "android")]
+        let _ = (sr, canto);
+        #[cfg(target_os = "android")]
+        let canto = true;
         if canto {
             let c = Canto::new(intensidad);
             let retraso = c.retraso();
             RuidoVivo { motor: Motor::Canto(Box::new(c)), retraso }
         } else {
-            let h = Habla::new(sr, intensidad);
-            let retraso = h.retraso;
-            RuidoVivo { motor: Motor::Habla(Box::new(h)), retraso }
+            #[cfg(not(target_os = "android"))]
+            {
+                let h = Habla::new(sr, intensidad);
+                let retraso = h.retraso;
+                return RuidoVivo { motor: Motor::Habla(Box::new(h)), retraso };
+            }
+            #[cfg(target_os = "android")]
+            unreachable!()
         }
     }
 
@@ -44,6 +60,7 @@ impl RuidoVivo {
     pub fn intensidad(&mut self, f: f32) {
         match &mut self.motor {
             Motor::Canto(c) => c.intensidad(f),
+            #[cfg(not(target_os = "android"))]
             Motor::Habla(h) => h.intensidad(f),
         }
     }
@@ -52,6 +69,7 @@ impl RuidoVivo {
     pub fn procesar(&mut self, entrada: &[f32], salida: &mut Vec<f32>) {
         match &mut self.motor {
             Motor::Canto(c) => c.procesar(entrada, salida),
+            #[cfg(not(target_os = "android"))]
             Motor::Habla(h) => h.procesar(entrada, salida),
         }
     }
@@ -232,6 +250,7 @@ impl Canto {
 // Hablar: DeepFilterNet 3
 
 /// Intensidad (0..1) a decibeles que puede bajar el ruido. Arriba del 99 % no hay tope.
+#[cfg(not(target_os = "android"))]
 fn habla_db(f: f32) -> f32 {
     let f = f.clamp(0.0, 1.0);
     if f >= 0.99 {
@@ -242,6 +261,7 @@ fn habla_db(f: f32) -> f32 {
 }
 
 /// Remuestreo lineal continuo (de a pedazos, sin cortes entre llamadas).
+#[cfg(not(target_os = "android"))]
 struct Remuestreo {
     /// muestras de entrada por cada muestra de salida
     paso: f64,
@@ -250,6 +270,7 @@ struct Remuestreo {
     prev: f32,
 }
 
+#[cfg(not(target_os = "android"))]
 impl Remuestreo {
     fn new(sr_entrada: f64, sr_salida: f64) -> Self {
         Remuestreo { paso: sr_entrada / sr_salida, t: 0.0, prev: 0.0 }
@@ -266,6 +287,7 @@ impl Remuestreo {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 struct Habla {
     dn: Box<Denoiser>,
     a48: Remuestreo,
@@ -279,6 +301,7 @@ struct Habla {
 
 /// «Solo mi voz» al hablar: después del filtro, apaga lo que suena bastante más bajo que una voz cerca
 /// del micrófono (gente lejos, la tele de la otra pieza). Trabaja a 48 kHz, dentro del bloque de 10 ms.
+#[cfg(not(target_os = "android"))]
 struct Puerta {
     on: bool,
     env: f32,
@@ -286,6 +309,7 @@ struct Puerta {
     espera: u32,
 }
 
+#[cfg(not(target_os = "android"))]
 impl Puerta {
     /// nivel desde el que se considera voz (-42 dBFS), cuánto baja lo demás (-30 dB) y tiempos
     const UMBRAL: f32 = 0.008;
@@ -315,6 +339,7 @@ impl Puerta {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Habla {
     fn new(sr: u32, intensidad: f32) -> Self {
         let db = habla_db(intensidad);

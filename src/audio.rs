@@ -158,6 +158,12 @@ pub struct Recorder {
 /// `guardar` = false: solo para escucharse (no acumula lo que entra).
 /// `canal`: 0 = mezcla de todos los canales de la entrada; 1, 2… = solo ese canal.
 pub fn record(status: Arc<Status>, entrada: &str, guardar: bool, canal: usize) -> Result<Recorder, String> {
+    record_con(status, entrada, guardar, canal, true)
+}
+
+/// Como `record`; con `escucha` = false no alimenta lo que te escuchas (las pistas extra de la
+/// grabación multipista: solo la principal suena en tus auriculares).
+pub fn record_con(status: Arc<Status>, entrada: &str, guardar: bool, canal: usize, escucha: bool) -> Result<Recorder, String> {
     #[cfg(target_os = "android")]
     if !request_mic() {
         return Err("Concede el permiso de micrófono y vuelve a pulsar Grabar.".into());
@@ -174,9 +180,11 @@ pub fn record(status: Arc<Status>, entrada: &str, guardar: bool, canal: usize) -
     let sr = cfg.sample_rate;
     let chans = cfg.channels as usize;
     let buf = Arc::new(Mutex::new(Vec::<f32>::with_capacity(sr as usize * 30)));
-    status.monitor.sr.store(sr, Ordering::Relaxed);
-    if let Ok(mut q) = status.monitor.cola.lock() {
-        q.clear();
+    if escucha {
+        status.monitor.sr.store(sr, Ordering::Relaxed);
+        if let Ok(mut q) = status.monitor.cola.lock() {
+            q.clear();
+        }
     }
     let caido = status.clone();
     let err = move |e: cpal::Error| {
@@ -226,7 +234,7 @@ pub fn record(status: Arc<Status>, entrada: &str, guardar: bool, canal: usize) -
             }
             let prev = f32::from_bits(status.input.load(Ordering::Relaxed));
             status.input.store(prev.max(pk).to_bits(), Ordering::Relaxed);
-            if status.monitor.on.load(Ordering::Relaxed) {
+            if escucha && status.monitor.on.load(Ordering::Relaxed) {
                 if let (Ok(b), Ok(mut q)) = (buf.lock(), status.monitor.cola.lock()) {
                     let n = b.len().saturating_sub(nuevos);
                     q.extend(b[n..].iter().copied());
@@ -315,6 +323,71 @@ pub fn vibrar() {
             let win = env.call_method(&act, "getWindow", "()Landroid/view/Window;", &[])?.l()?;
             let vista = env.call_method(&win, "getDecorView", "()Landroid/view/View;", &[])?.l()?;
             env.call_method(&vista, "performHapticFeedback", "(I)Z", &[JValue::Int(LONG_PRESS)])?;
+            Ok(())
+        })();
+        if r.is_err() {
+            let _ = env.exception_clear();
+        }
+    }));
+}
+
+/// Avisa a Android que hay un archivo nuevo (MediaScanner): así la canción exportada aparece en la
+/// app de música, en WhatsApp y en el explorador sin reiniciar el teléfono.
+#[cfg(target_os = "android")]
+pub fn avisar_archivo_nuevo(ruta: &std::path::Path) {
+    use jni::objects::{JObject, JValue};
+    let ruta = ruta.to_string_lossy().to_string();
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread() else { return };
+    let act = actividad(&ctx);
+    let r = (|| -> jni::errors::Result<()> {
+        let txt = env.new_string(&ruta)?;
+        let arr = env.new_object_array(1, "java/lang/String", &txt)?;
+        let nulo = JObject::null();
+        env.call_static_method(
+            "android/media/MediaScannerConnection",
+            "scanFile",
+            "(Landroid/content/Context;[Ljava/lang/String;[Ljava/lang/String;Landroid/media/MediaScannerConnection$OnScanCompletedListener;)V",
+            &[JValue::Object(&act), JValue::Object(&arr), JValue::Object(&nulo), JValue::Object(&nulo)],
+        )?;
+        Ok(())
+    })();
+    if r.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
+/// Abre el menú «Compartir» de Android con un archivo de audio (WhatsApp, Drive, correo…).
+#[cfg(target_os = "android")]
+pub fn compartir_archivo(ruta: &std::path::Path) {
+    use jni::objects::JValue;
+    let ruta = ruta.to_string_lossy().to_string();
+    let Some(app) = APP_ANDROID.get() else { return };
+    app.run_on_java_main_thread(Box::new(move || {
+        let ctx = ndk_context::android_context();
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let act = actividad(&ctx);
+        let r = (|| -> jni::errors::Result<()> {
+            // sin FileProvider: se permite pasar la ruta del archivo (Uri file://) a la otra app
+            let builder = env.new_object("android/os/StrictMode$VmPolicy$Builder", "()V", &[])?;
+            let pol = env.call_method(&builder, "build", "()Landroid/os/StrictMode$VmPolicy;", &[])?.l()?;
+            env.call_static_method("android/os/StrictMode", "setVmPolicy", "(Landroid/os/StrictMode$VmPolicy;)V", &[JValue::Object(&pol)])?;
+            let jruta = env.new_string(&ruta)?;
+            let file = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[JValue::Object(&jruta)])?;
+            let uri = env.call_static_method("android/net/Uri", "fromFile", "(Ljava/io/File;)Landroid/net/Uri;", &[JValue::Object(&file)])?.l()?;
+            let accion = env.new_string("android.intent.action.SEND")?;
+            let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&accion)])?;
+            let tipo = env.new_string(if ruta.to_lowercase().ends_with(".mp3") { "audio/mpeg" } else { "audio/*" })?;
+            env.call_method(&intent, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&tipo)])?;
+            let extra = env.new_string("android.intent.extra.STREAM")?;
+            env.call_method(&intent, "putExtra", "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;", &[JValue::Object(&extra), JValue::Object(&uri)])?;
+            // FLAG_GRANT_READ_URI_PERMISSION
+            env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(1)])?;
+            let titulo = env.new_string("Compartir canción")?;
+            let elegir = env.call_static_method("android/content/Intent", "createChooser", "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;", &[JValue::Object(&intent), JValue::Object(&titulo)])?.l()?;
+            env.call_method(&act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&elegir)])?;
             Ok(())
         })();
         if r.is_err() {

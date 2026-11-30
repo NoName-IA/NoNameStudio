@@ -49,6 +49,9 @@ pub struct Monitor {
     pub ruido_on: AtomicBool,
     pub ruido_canto: AtomicBool,
     pub ruido_int: AtomicU32,
+    /// canal de guitarra o bajo que se toca en vivo (0 = voz): lo que entra pasa por los efectos
+    /// de ese canal (amplificador, pedales) en vez del nivelador y el autotune de la voz
+    pub instrumento: AtomicU32,
 }
 
 /// Estado compartido con la interfaz (solo atómicos, sin bloqueos).
@@ -130,6 +133,7 @@ impl Status {
                 ruido_on: AtomicBool::new(false),
                 ruido_canto: AtomicBool::new(true),
                 ruido_int: AtomicU32::new(0.7f32.to_bits()),
+                instrumento: AtomicU32::new(0),
             },
         }
     }
@@ -305,6 +309,11 @@ pub struct Engine {
     mon_pico: f32,
     mon_lim: f32,
     mon_verb: crate::fx::Verb,
+    /// efectos del canal de guitarra o bajo que se toca en vivo y bloques de trabajo
+    mon_fx: Vec<crate::efectos::Proceso>,
+    mon_fx_ch: u32,
+    mon_l: Vec<f32>,
+    mon_r: Vec<f32>,
     /// última nota tocada en cada canal (para el glide del sintetizador)
     ultima_nota: Vec<f32>,
     /// muestras de precuenta que faltan y muestras ya contadas
@@ -381,6 +390,10 @@ impl Engine {
             mon_pico: 0.0,
             mon_lim: 1.0,
             mon_verb: crate::fx::Verb::new(sr),
+            mon_fx: Vec::new(),
+            mon_fx_ch: 0,
+            mon_l: Vec::with_capacity(4096),
+            mon_r: Vec::with_capacity(4096),
             reposo: 0,
             precuenta: 0,
             precuenta_pos: 0,
@@ -477,6 +490,7 @@ impl Engine {
                     self.pos = steps * new_sps;
                 }
                 self.sync_strips();
+                self.refrescar_clips();
             }
             Cmd::Play { mode, from_step } => self.start(mode, from_step),
             Cmd::ClicPrueba => self.clic(0, 0),
@@ -512,14 +526,18 @@ impl Engine {
                     self.samples.remove(&(pat, ch));
                 }
             },
-            Cmd::File { key, buf } => match buf {
-                Some(b) => {
-                    self.files.insert(key, b);
+            Cmd::File { key, buf } => {
+                match buf {
+                    Some(b) => {
+                        self.files.insert(key, b);
+                    }
+                    None => {
+                        self.files.remove(&key);
+                    }
                 }
-                None => {
-                    self.files.remove(&key);
-                }
-            },
+                // si llegó el audio ya procesado (tono, tempo) de un clip que suena, se cambia al momento
+                self.refrescar_clips();
+            }
             Cmd::PreviewFile(b) => {
                 self.prev_voice = b.map(|b| {
                     let n = b.frames() as f64;
@@ -554,6 +572,14 @@ impl Engine {
         let len = if held { 600.0 } else { 0.45 };
         if self.voices.len() >= 900 {
             return;
+        }
+        // pad con un audio que suena entero (one-shot): volver a tocarlo corta el que ya sonaba,
+        // como en una MPC (si no, los dos se encimaban)
+        let c = &self.proj.channels[ci];
+        if c.inst == Inst::Sampler && c.smp.oneshot && !c.smp.slice {
+            for x in self.voices.iter_mut().filter(|x| x.ch == ci && x.is_file() && !x.held && x.clip.is_none()) {
+                x.kill();
+            }
         }
         let before = self.voices.len();
         self.dispatch(Trig { tg: 1.0, tp: 0.0, ci, m: m as f32, v, len, delay: 0, seed });
@@ -804,6 +830,7 @@ impl Engine {
                 let Some((tg, tp)) = self.proj.pista_suena(cl.track as usize) else { continue };
                 if let Some(mut v) = self.clip_voice(ci, i, (s - cs) as f64, base_delay as u32, tg) {
                     v.pan = tp;
+                    v.clip = Some((self.proj.audio_clips[i].id, self.firma_clip(i)));
                     self.voices.push(v);
                 }
             }
@@ -914,6 +941,100 @@ impl Engine {
         Some(v)
     }
 
+    /// Firma de lo que obliga a volver a arrancar la voz de un clip: archivo, tono, tempo, al revés,
+    /// desplazamiento, lugar, canal y si ya está su versión procesada.
+    fn firma_clip(&self, idx: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let cl = &self.proj.audio_clips[idx];
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let file = cl.file();
+        let ratio = cl.ratio(self.proj.bpm);
+        let key = proc_key(file, ratio, cl.pitch, cl.reverse);
+        file.hash(&mut h);
+        self.files.contains_key(&key).hash(&mut h);
+        self.files.contains_key(file).hash(&mut h);
+        key.hash(&mut h);
+        cl.off.to_bits().hash(&mut h);
+        (cl.start, cl.len, cl.ch).hash(&mut h);
+        h.finish()
+    }
+
+    /// Aplica en vivo los cambios de los clips de audio mientras suena la canción: volumen, paneo y
+    /// fundidos se cambian en la voz que ya suena; si cambió el tono, el tempo, la toma, el lugar o
+    /// llegó el audio procesado, la voz se vuelve a arrancar en el punto donde va. Así lo que tocas en
+    /// una voz o pista se oye al instante, sin esperar a que el clip vuelva a empezar.
+    fn refrescar_clips(&mut self) {
+        if !self.playing || self.offline || self.mode != Mode::Song || self.precuenta > 0 || self.pos < 0.0 {
+            return;
+        }
+        let pos = self.song_pos();
+        let any_solo = self.proj.channels.iter().any(|c| c.solo);
+        // qué clip debería sonar ahora y con qué volumen
+        let mut deben: Vec<(usize, usize, f32, f32)> = vec![];
+        for (i, cl) in self.proj.audio_clips.iter().enumerate() {
+            let (cs, ce) = (cl.start as f64, (cl.start + cl.len) as f64);
+            if pos < cs || pos >= ce {
+                continue;
+            }
+            let Some(ci) = self.proj.channels.iter().position(|c| c.id == cl.ch) else { continue };
+            let c = &self.proj.channels[ci];
+            if c.mute || (any_solo && !c.solo) {
+                continue;
+            }
+            let Some((tg, tp)) = self.proj.pista_suena(cl.track as usize) else { continue };
+            deben.push((i, ci, tg, tp));
+        }
+        let mut vivos: Vec<u32> = vec![];
+        for v in self.voices.iter_mut() {
+            let Some((id, firma)) = v.clip else { continue };
+            if v.done {
+                continue;
+            }
+            let Some(&(i, _, tg, tp)) = deben.iter().find(|d| self.proj.audio_clips[d.0].id == id) else {
+                // ya no debe sonar (borrado, movido, silenciado); las que todavía esperan su turno se dejan
+                if v.delay == 0 {
+                    v.kill();
+                    v.clip = None;
+                }
+                continue;
+            };
+            let _ = firma;
+            let cl = &self.proj.audio_clips[i];
+            v.ajustar_clip(cl.gain, tg, cl.fade_in, cl.fade_out);
+            v.pan = tp;
+            vivos.push(id);
+        }
+        // firmas: las voces con otra firma se reinician
+        let firmas: Vec<(u32, u64)> = deben.iter().map(|d| (self.proj.audio_clips[d.0].id, self.firma_clip(d.0))).collect();
+        for v in self.voices.iter_mut() {
+            let Some((id, firma)) = v.clip else { continue };
+            if v.done {
+                continue;
+            }
+            if let Some(&(_, f)) = firmas.iter().find(|x| x.0 == id) {
+                if f != firma {
+                    v.kill();
+                    v.clip = None;
+                    vivos.retain(|x| *x != id);
+                }
+            }
+        }
+        let sps = self.sps();
+        for (k, &(i, ci, tg, tp)) in deben.iter().enumerate() {
+            let id = firmas[k].0;
+            if vivos.contains(&id) {
+                continue;
+            }
+            let off = pos - self.proj.audio_clips[i].start as f64;
+            let _ = sps;
+            if let Some(mut v) = self.clip_voice(ci, i, off, 0, tg) {
+                v.pan = tp;
+                v.clip = Some((id, firmas[k].1));
+                self.voices.push(v);
+            }
+        }
+    }
+
     /// Voz de un clip de audio empezando `off_steps` pasos dentro del clip.
     fn clip_voice(&self, ci: usize, idx: usize, off_steps: f64, delay: u32, vol: f32) -> Option<Voice> {
         let cl = &self.proj.audio_clips[idx];
@@ -987,6 +1108,13 @@ impl Engine {
         self.mon_buf.push(self.mon_last);
         self.mon_buf.extend(q.drain(..take));
         drop(q);
+        let inst = m.instrumento.load(Ordering::Relaxed);
+        if inst != 0 {
+            self.mix_instrumento(out, inst, frames, ratio, take, gain);
+            self.mon_last = self.mon_buf[take];
+            self.mon_frac = fin - take as f64;
+            return;
+        }
         let tune_on = m.tune_on.load(Ordering::Relaxed);
         let acorde = m.acorde.load(Ordering::Relaxed) as u16;
         let mascara = if m.seguir.load(Ordering::Relaxed) && acorde.count_ones() >= 3 { acorde as u32 } else { m.tune_mask.load(Ordering::Relaxed) };
@@ -1062,6 +1190,48 @@ impl Engine {
         }
         m.cantada.store(self.mon_tune.cantada.to_bits(), Ordering::Relaxed);
         m.objetivo.store((self.mon_tune.objetivo + 1).max(0) as u32, Ordering::Relaxed);
+    }
+
+    /// Guitarra o bajo en vivo: la entrada pasa por los efectos del canal (amplificador, gabinete,
+    /// pedales), sin nivelador ni autotune; un limitador limpio cuida que no sature.
+    fn mix_instrumento(&mut self, out: &mut [f32], inst: u32, frames: usize, ratio: f64, take: usize, gain: f32) {
+        self.mon_l.clear();
+        self.mon_r.clear();
+        for f in 0..frames {
+            let p = self.mon_frac + f as f64 * ratio;
+            let i = p as usize;
+            let fr = (p - i as f64) as f32;
+            let a = self.mon_buf[i.min(take)];
+            let b = self.mon_buf[(i + 1).min(take)];
+            let v = (a + (b - a) * fr) * gain;
+            self.mon_l.push(v);
+            self.mon_r.push(v);
+        }
+        if self.mon_fx_ch != inst {
+            self.mon_fx.clear();
+            self.mon_fx_ch = inst;
+        }
+        let pasos_s = self.proj.bpm.max(20.0) / 60.0 * 4.0;
+        if let Some(c) = self.proj.channels.iter().find(|c| c.id == inst) {
+            crate::efectos::sincronizar(&mut self.mon_fx, &c.efectos, self.sr);
+            for (p, e) in self.mon_fx.iter_mut().zip(&c.efectos) {
+                if e.on {
+                    p.procesar(&mut self.mon_l, &mut self.mon_r, e, pasos_s);
+                }
+            }
+        }
+        let rel_lim = 1.0 - (-1.0 / (0.08 * self.sr)).exp();
+        for f in 0..frames {
+            let (l, r) = (self.mon_l[f], self.mon_r[f]);
+            let pico = l.abs().max(r.abs()) * self.mon_lim;
+            if pico > 0.95 {
+                self.mon_lim *= 0.95 / pico;
+            } else {
+                self.mon_lim += (1.0 - self.mon_lim) * rel_lim;
+            }
+            out[f * 2] += l * self.mon_lim;
+            out[f * 2 + 1] += r * self.mon_lim;
+        }
     }
 
     /// Valores de automatización en la posición actual (solo en modo canción).

@@ -44,6 +44,22 @@ impl StudioApp {
         }
     }
 
+    /// Suma una carpeta de plugins a las de Ajustes (si no estaba) y vuelve a buscar.
+    #[cfg(windows)]
+    pub(super) fn agregar_carpeta_plugins(&mut self, d: PathBuf) {
+        let s = d.to_string_lossy().to_string();
+        if !self.settings.plugin_dirs.contains(&s) {
+            self.settings.plugin_dirs.push(s);
+            self.save_settings();
+        }
+        let antes = self.plug.list.len();
+        self.rescan_plugins();
+        let nuevos = self.plug.list.len().saturating_sub(antes);
+        if nuevos > 0 {
+            self.msg = format!("{nuevos} plugin(s) nuevo(s) de «{}». Ya están en las listas de instrumentos y efectos.", d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        }
+    }
+
     pub(super) fn rescan_plugins(&mut self) {
         #[cfg(windows)]
         {
@@ -320,6 +336,18 @@ impl StudioApp {
                 }));
                 if ui.button("Buscar plugins").clicked() {
                     self.rescan_plugins();
+                }
+                if ui.button("Agregar carpeta…").on_hover_text("Una carpeta con plugins .clap (se buscan también en sus subcarpetas)").clicked() {
+                    if let Some(d) = rfd::FileDialog::new().set_title("Carpeta con plugins CLAP").pick_folder() {
+                        self.agregar_carpeta_plugins(d);
+                    }
+                }
+                if ui.button("Agregar plugin (.clap)…").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().set_title("Plugin CLAP").add_filter("Plugin CLAP", &["clap"]).pick_file() {
+                        if let Some(d) = f.parent() {
+                            self.agregar_carpeta_plugins(d.to_path_buf());
+                        }
+                    }
                 }
             });
             ui.label(RichText::new(format!("{} plugins CLAP disponibles. Carpetas: Common Files\\CLAP y las de Ajustes.", self.plug.list.len())).small().color(DIM));

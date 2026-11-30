@@ -54,6 +54,9 @@ impl StudioApp {
                     let tipo = e.tipo;
                     let nombres = tipo.perillas();
                     for k in 0..4 {
+                        if nombres[k].is_empty() {
+                            continue;
+                        }
                         ui.vertical(|ui| {
                             ui.set_width(78.0);
                             let r = knob(ui, &mut e.p[k], 0.0, 1.0, tipo.por_defecto().p[k], nombres[k], |v| tipo.valor(k, v, bpm));
@@ -61,6 +64,10 @@ impl StudioApp {
                                 foto = true;
                             }
                         });
+                    }
+                    if tipo.una_perilla() {
+                        ui.label(RichText::new(tipo.ayuda()).small().color(DIM));
+                        return;
                     }
                     ui.vertical(|ui| {
                         ui.set_width(78.0);

@@ -189,6 +189,8 @@ pub struct Voice {
     smp: Option<Box<SmpState>>,
     /// paneo propio de la voz (-1…1; lo usa el paneo de la pista de la playlist)
     pub pan: f32,
+    /// clip de la playlist que suena en esta voz (id y firma de lo que obliga a reiniciarla)
+    pub clip: Option<(u32, u64)>,
     /// caídas exponenciales que se actualizan multiplicando (valor y factor por muestra)
     ex: [f32; 2],
     exf: [f32; 2],
@@ -250,7 +252,7 @@ impl Voice {
             Inst::Crash => (Biquad::new(FType::High, (4200.0 * k).min(15000.0), 0.7, 0.0, sr), Biquad::new(FType::Band, 3300.0 * k, 0.6, 0.0, sr), 2.0 * d + 0.1),
         };
         let note = m.round().clamp(0.0, 127.0) as u8;
-        Voice { ch, kind, delay, t: 0.0, end, vel, freq: mtof(m), k, d, len, ph: [0.0; 4], f1, f2, rng, m, wave: None, sample: None, spos: 0.0, srate: 1.0, done: false, note, held: false, smp: None, pan: 0.0, ex: [1.0; 2], exf: [0.0; 2] }
+        Voice { ch, kind, delay, t: 0.0, end, vel, freq: mtof(m), k, d, len, ph: [0.0; 4], f1, f2, rng, m, wave: None, sample: None, spos: 0.0, srate: 1.0, done: false, note, held: false, smp: None, pan: 0.0, clip: None, ex: [1.0; 2], exf: [0.0; 2] }
     }
 
     /// Voz que reproduce un archivo. `len` = duración de la nota (s); `max_t` = tope (s).
@@ -302,6 +304,16 @@ impl Voice {
             self.end = self.end.min(self.t + 0.006);
         } else {
             self.release();
+        }
+    }
+
+    /// Cambia en vivo lo que se puede cambiar sin reiniciar un clip: ganancia, volumen y fundidos.
+    pub fn ajustar_clip(&mut self, gain: f32, vel: f32, fade_in: f32, fade_out: f32) {
+        self.vel = vel;
+        if let Some(s) = &mut self.smp {
+            s.gain = gain;
+            s.fade_in = fade_in;
+            s.fade_out = fade_out;
         }
     }
 

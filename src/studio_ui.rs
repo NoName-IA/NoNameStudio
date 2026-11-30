@@ -18,6 +18,8 @@ pub(super) struct Settings {
     pub plugin_dirs: Vec<String>,
     /// carpetas favoritas del navegador
     pub fav_dirs: Vec<String>,
+    /// carpetas cargadas como kits de batería (aparecen en la lista de kits de los Pads)
+    pub kit_dirs: Vec<String>,
     /// nombre del teclado MIDI preferido
     pub midi_port: String,
     /// cuantizar lo que se graba con el teclado MIDI
@@ -108,6 +110,12 @@ pub(super) struct Settings {
     /// atajos de teclado cambiados (id de la acción → «Ctrl+S»; vacío = sin tecla)
     #[serde(default)]
     pub teclas: std::collections::BTreeMap<String, String>,
+    /// grabar automatización al mover perillas mientras suena la canción
+    pub auto_grabar: bool,
+    /// grabar MIDI sumando notas (si no, reemplaza las del canal en el patrón)
+    pub midi_overdub: bool,
+    /// perillas del controlador MIDI asignadas: (número de CC, destino)
+    pub midi_map: Vec<(u8, AutoTarget)>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -116,6 +124,7 @@ impl Default for Settings {
             version_min: 5,
             plugin_dirs: vec![],
             fav_dirs: vec![],
+            kit_dirs: vec![],
             midi_port: String::new(),
             midi_quant: true,
             tutorial_done: false,
@@ -162,6 +171,9 @@ impl Default for Settings {
             ayudas: true,
             zoom_movil_v2: false,
             teclas: Default::default(),
+            auto_grabar: false,
+            midi_overdub: true,
+            midi_map: vec![],
         }
     }
 }
@@ -233,6 +245,12 @@ pub(super) enum FileMsg {
     Preview(Result<Buf, String>),
     /// toma afinada con NN Tune para un clip: (clip, nombre del archivo nuevo, audio)
     Afinado(u32, Result<(String, Buf), String>),
+    /// resultado de una herramienta del menú del clip (clip, nombre de la herramienta, resultado)
+    Herramienta(u32, String, Result<Salida, String>),
+    /// canal congelado: (canal, archivo, audio, largo en pasos)
+    Congelado(u32, Result<(String, Buf, u32), String>),
+    /// AutoMix: (canal, sonoridad, balance) de cada canal que suena
+    AutoMix(Vec<(u32, f32, [f32; 3])>),
 }
 
 pub(super) type MasterRes = Result<(f32, f32, [Band; 6], CompP), String>;
@@ -450,6 +468,9 @@ impl StudioApp {
                     }
                 }
                 FileMsg::RetuneListo(id, clave, data) => self.retune_listo(id, clave, data),
+                FileMsg::Herramienta(id, titulo, r) => self.herramienta_lista(id, titulo, r),
+                FileMsg::Congelado(ch, r) => self.congelado_listo(ch, r),
+                FileMsg::AutoMix(m) => self.automix_listo(m),
                 FileMsg::Armonia(id, que, r) => match r {
                     Ok((name, b)) => {
                         let b = Arc::new(b);
@@ -481,7 +502,7 @@ impl StudioApp {
     }
 
     /// Decodifica y registra un archivo ya copiado en la carpeta de samples.
-    fn load_now(&mut self, name: &str) -> Option<Arc<Buf>> {
+    pub(super) fn load_now(&mut self, name: &str) -> Option<Arc<Buf>> {
         if let Some(b) = self.files.get(name) {
             return Some(b.clone());
         }
@@ -648,6 +669,7 @@ impl StudioApp {
         let mut ir: Option<Option<PathBuf>> = None;
         let mut cerrar = false;
         let mut elegido: Option<PathBuf> = None;
+        let mut kit_carpeta: Option<PathBuf> = None;
         egui::Area::new(egui::Id::new("sel_fondo")).order(egui::Order::Foreground).fixed_pos(pantalla.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
             ui.painter().rect_filled(r, 0, Color32::from_black_alpha(160));
@@ -668,7 +690,7 @@ impl StudioApp {
                         let raiz = self.browser_roots().iter().any(|(_, p)| Some(p) == dir.as_ref());
                         ir = Some(if raiz { None } else { arriba });
                     }
-                    ui.label(RichText::new(if dir.is_none() { "Elegir audio" } else { "Elige un audio o una carpeta" }).strong().size(16.0).color(Color32::WHITE));
+                    ui.label(RichText::new(if self.elegir_kit_dir { "Kit desde una carpeta" } else if dir.is_none() { "Elegir audio" } else { "Elige un audio o una carpeta" }).strong().size(16.0).color(Color32::WHITE));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(egui::Button::new("Cerrar").min_size(Vec2::new(80.0, 34.0))).clicked() {
                             cerrar = true;
@@ -677,6 +699,15 @@ impl StudioApp {
                 });
                 if let Some(d) = &dir {
                     ui.add(egui::Label::new(RichText::new(d.display().to_string()).small().color(DIM)).truncate());
+                    if self.elegir_kit_dir {
+                        let n = lista.iter().filter(|x| !x.2).count();
+                        let txt = if n > 0 { format!("Usar esta carpeta como kit ({n} sonidos)") } else { "Usar esta carpeta como kit".to_string() };
+                        if ui.add(egui::Button::new(RichText::new(txt).strong().color(Color32::from_gray(15))).fill(ACCENT).min_size(Vec2::new(ui.available_width(), 40.0))).clicked() {
+                            kit_carpeta = Some(d.clone());
+                        }
+                    }
+                } else if self.elegir_kit_dir {
+                    ui.label(RichText::new("Entra a la carpeta con los sonidos del kit y toca «Usar esta carpeta como kit».").small().color(DIM));
                 }
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().id_salt("sel_lista").auto_shrink([false, false]).show(ui, |ui| {
@@ -711,7 +742,11 @@ impl StudioApp {
                 });
             });
         });
-        if let Some(p) = elegido {
+        if let Some(d) = kit_carpeta {
+            self.kit_de_carpeta(&d);
+            cerrar = true;
+        }
+        if let Some(p) = elegido.filter(|_| !self.elegir_kit_dir) {
             if self.elegir_al_rack {
                 self.import_to_rack(&p);
             } else {
@@ -728,6 +763,7 @@ impl StudioApp {
             self.elegir_audio = None;
             self.elegir_cache = None;
             self.elegir_al_rack = false;
+            self.elegir_kit_dir = false;
         }
     }
 
@@ -958,6 +994,90 @@ impl StudioApp {
         self.p.tracks.len() as u32
     }
 
+    /// Menú del bucle: prenderlo, compás de inicio y de fin con botones grandes (cómodo con el dedo),
+    /// largos rápidos y ponerlo donde está el cabezal.
+    pub(super) fn menu_bucle(&mut self, ui: &mut Ui) {
+        ui.set_width(270.0);
+        let movil = self.plat.mobile;
+        let alto = if movil { 40.0 } else { 28.0 };
+        let mut cambio = false;
+        let (mut a, mut b, mut on) = (self.p.loop_a, self.p.loop_b, self.p.loop_on);
+        if b <= a {
+            b = a + 4;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Bucle").strong().size(15.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::selectable(on, if on { "Prendido" } else { "Apagado" }).min_size(Vec2::new(96.0, alto))).clicked() {
+                    on = !on;
+                    cambio = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        // fila: − número +
+        let mut fila = |ui: &mut Ui, nombre: &str, v: &mut u32, min: u32, max: u32| -> bool {
+            let mut c = false;
+            ui.horizontal(|ui| {
+                ui.add_sized([70.0, alto], egui::Label::new(RichText::new(nombre).color(DIM)));
+                if ui.add_enabled(*v > min, egui::Button::new(RichText::new("−").size(18.0)).min_size(Vec2::new(alto + 8.0, alto))).clicked() {
+                    *v -= 1;
+                    c = true;
+                }
+                ui.add_sized([70.0, alto], egui::Label::new(RichText::new(format!("compás {}", *v + 1)).strong()));
+                if ui.add_enabled(*v < max, egui::Button::new(RichText::new("+").size(18.0)).min_size(Vec2::new(alto + 8.0, alto))).clicked() {
+                    *v += 1;
+                    c = true;
+                }
+            });
+            c
+        };
+        if fila(ui, "Empieza", &mut a, 0, 998) {
+            if b <= a {
+                b = a + 1;
+            }
+            cambio = true;
+        }
+        let mut fin = b - 1;
+        if fila(ui, "Termina", &mut fin, a, 999) {
+            b = fin + 1;
+            cambio = true;
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("LARGO").small().color(DIM));
+        ui.horizontal_wrapped(|ui| {
+            for n in [1u32, 2, 4, 8, 16] {
+                let sel = b - a == n;
+                if ui.add(egui::Button::selectable(sel, format!("{n} c")).min_size(Vec2::new(44.0, alto))).on_hover_text(format!("{n} compás(es) desde donde empieza")).clicked() {
+                    b = a + n;
+                    cambio = true;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if ui.add(egui::Button::new("Empezar donde está el cabezal").min_size(Vec2::new(ui.available_width(), alto))).clicked() {
+            let largo = b - a;
+            a = self.play_from / STEPS_PER_BAR;
+            b = a + largo.max(1);
+            cambio = true;
+        }
+        if ui.add(egui::Button::new("Toda la canción").min_size(Vec2::new(ui.available_width(), alto))).clicked() {
+            a = 0;
+            b = self.p.song_bars().max(1);
+            cambio = true;
+        }
+        if cambio {
+            self.snap();
+            self.p.loop_a = a;
+            self.p.loop_b = b.max(a + 1);
+            self.p.loop_on = on;
+            self.send();
+        }
+        ui.add_space(2.0);
+        let ayuda = if movil { "En la regla: arrastra las agarraderas para estirarlo, el centro para moverlo; tócalo para prenderlo o apagarlo." } else { "En la regla: arrastra los bordes para estirarlo y el centro para moverlo; clic para prenderlo o apagarlo." };
+        ui.label(RichText::new(ayuda).small().color(DIM));
+    }
+
     pub(super) fn playlist_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
@@ -971,12 +1091,27 @@ impl StudioApp {
                 }
             });
             let mut lp = self.p.loop_on;
+            ui.spacing_mut().item_spacing.x = 2.0;
             if ui.add(egui::Button::selectable(lp, "Bucle")).on_hover_text("Repite la región marcada en la regla (arrastra sobre la regla para marcarla)").clicked() {
                 self.snap();
                 lp = !lp;
                 self.p.loop_on = lp;
+                if lp && self.p.loop_b <= self.p.loop_a {
+                    // sin región marcada: un bucle de 4 compases desde el cabezal
+                    let a = self.play_from / STEPS_PER_BAR;
+                    self.p.loop_a = a;
+                    self.p.loop_b = a + 4;
+                }
                 self.send();
             }
+            let flecha = ui.add(egui::Button::new("").min_size(Vec2::new(if self.plat.mobile { 34.0 } else { 22.0 }, ui.spacing().interact_size.y))).on_hover_text("Ajustar el bucle: dónde empieza, cuánto dura…");
+            {
+                // flechita hacia abajo dibujada (la fuente no trae ▾)
+                let c = flecha.rect.center();
+                ui.painter().add(egui::Shape::convex_polygon(vec![c + Vec2::new(-4.5, -2.0), c + Vec2::new(4.5, -2.0), c + Vec2::new(0.0, 3.0)], Color32::from_gray(220), Stroke::NONE));
+            }
+            egui::Popup::menu(&flecha).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.menu_bucle(ui));
+            ui.spacing_mut().item_spacing.x = 8.0;
             let pn = self.p.punch;
             if ui.add(egui::Button::selectable(pn, "Punch")).on_hover_text("Al grabar audio solo se conserva lo que cae dentro de la región").clicked() {
                 self.snap();
@@ -1076,7 +1211,10 @@ impl StudioApp {
             }
             let elegida = elegidas.contains(&(t as u32));
             let pista = self.p.pista(t);
-            let suena = !(pista.mute || (solo_alguna && !pista.solo));
+            let _ = solo_alguna;
+            // también cuentan el silencio y el solo de su grupo
+            let suena = self.p.pista_suena(t).is_some();
+            let grupo = self.p.grupo(pista.grupo).cloned();
             if !suena {
                 // la pista no suena: su carril se ve apagado
                 let carril = Rect::from_min_size(Pos2::new(org.x, y0), Vec2::new(rect.right() - org.x, TH));
@@ -1098,13 +1236,21 @@ impl StudioApp {
             let tiene_audio = self.p.audio_clips.iter().any(|c| c.track as usize == t);
             let col = self.p.playlist.iter().find(|c| c.track as usize == t).and_then(|c| self.p.pattern(c.pat)).map(|p| c32(p.color)).unwrap_or(if tiene_audio { ACCENT } else { Color32::from_gray(76) });
             hp.rect_filled(Rect::from_min_size(hr.min, Vec2::new(3.0, TH)), 0, if suena { col } else { col.gamma_multiply(0.4) });
+            if let Some(g) = &grupo {
+                // pista en un grupo: franja del color del grupo y su nombre chiquito abajo
+                let gc = c32(g.color);
+                hp.rect_filled(Rect::from_min_size(hr.min + Vec2::new(3.0, 0.0), Vec2::new(3.0, TH)), 0, if suena { gc } else { gc.gamma_multiply(0.4) });
+                hp.text(Pos2::new(hr.left() + 30.0, y0 + 33.0), Align2::LEFT_CENTER, &g.nombre, FontId::proportional(9.5), gc);
+            }
             if v > 0.0 {
                 hp.rect_stroke(hr.shrink(0.5), 0, Stroke::new(1.0, Color32::from_white_alpha((190.0 * v) as u8)), StrokeKind::Inside);
             }
             // ícono: micrófono (audio) o nota (patrones)
             let ic = Pos2::new(hr.left() + 17.0, y0 + 19.0);
             let tinta = if suena { ACCENT2 } else { DIM };
-            if tiene_audio {
+            if self.plat.mobile {
+                // (en el teléfono ahí va el botón «⋮»)
+            } else if tiene_audio {
                 hp.rect_filled(Rect::from_center_size(ic - Vec2::new(0.0, 2.0), Vec2::new(6.0, 10.0)), 3, tinta);
                 hp.add(egui::Shape::line((0..=10).map(|i| {
                     let a = std::f32::consts::PI * i as f32 / 10.0;
@@ -1117,7 +1263,24 @@ impl StudioApp {
                 hp.line_segment([ic + Vec2::new(1.0, -7.0), ic + Vec2::new(5.5, -4.5)], Stroke::new(1.5, tinta));
             }
             // número y nombre
-            let nombre_r = Rect::from_min_max(Pos2::new(hr.left() + 30.0, y0 + 8.0), Pos2::new(hr.right() - 66.0, y0 + 30.0));
+            let nombre_r = Rect::from_min_max(Pos2::new(hr.left() + 30.0, y0 + 8.0), Pos2::new(hr.right() - if self.plat.mobile { 66.0 } else { 90.0 }, y0 + 30.0));
+            // «⋮»: opciones de la pista (volumen, paneo, renombrar…); en PC también con clic derecho.
+            // En el teléfono va en el lugar del ícono, para que el nombre no quede cortado.
+            {
+                let mr = if self.plat.mobile { Rect::from_min_size(Pos2::new(hr.left() + 5.0, y0 + 7.0), Vec2::new(24.0, 24.0)) } else { Rect::from_min_size(Pos2::new(hr.right() - 86.0, y0 + 9.0), Vec2::new(22.0, 20.0)) };
+                let mresp = ui.interact(mr, ui.id().with(("pista_menu", t)), Sense::click());
+                if mresp.hovered() {
+                    hp.rect_filled(mr, 5, Color32::from_gray(52));
+                }
+                for k in -1..=1 {
+                    hp.circle_filled(mr.center() + Vec2::new(0.0, k as f32 * 4.5), 1.7, Color32::WHITE);
+                }
+                let abrir = mresp.on_hover_text("Opciones de la pista: volumen, paneo, renombrar…").clicked() || (!self.plat.mobile && fondo.secondary_clicked());
+                if abrir {
+                    let donde = Pos2::new(hr.right() - 4.0, y0 + 6.0);
+                    self.pl_menu_pista = Some((t as u32, donde, 0));
+                }
+            }
             hp.with_clip_rect(nombre_r.intersect(clip)).text(Pos2::new(nombre_r.left(), nombre_r.center().y), Align2::LEFT_CENTER, format!("{:02}  {}", t + 1, self.p.tracks[t]), FontId::proportional(12.5), if suena { Color32::WHITE } else { DIM });
             // M y S
             for k in 0..2 {
@@ -1198,11 +1361,8 @@ impl StudioApp {
         let bresp = ui.interact(br, ui.id().with("pista_nueva"), Sense::click());
         hp_esq.rect_filled(br, 11, if bresp.hovered() { Color32::from_gray(56) } else { Color32::from_gray(41) });
         hp_esq.text(br.center(), Align2::CENTER_CENTER, "+  Añadir pista", FontId::proportional(12.0), Color32::WHITE);
-        if bresp.clicked() {
-            self.snap();
-            let n = self.p.tracks.len() as u32 + 1;
-            self.ensure_tracks(n);
-            self.send();
+        if bresp.on_hover_text("Voz, guitarra, bajo, instrumento, ritmos, sampler o una pista vacía").clicked() {
+            self.menu_pista_nueva = Some((Pos2::new(br.left(), br.bottom() + 4.0), 0));
         }
         if cambio {
             self.cambios = true;
@@ -1439,23 +1599,28 @@ impl StudioApp {
         }
         // grabación en curso
         if let Some(tr) = &self.rec_track {
-            let now = self.status.pos();
+            let now = self.pos_suave();
             let s0 = tr.region.map(|r| r.0).unwrap_or(tr.from) as f32;
             let track = tr.track;
+            // lo grabado durante la precuenta, la latencia y el filtro de ruido no va en el clip
+            // (se quita al parar): se salta también al dibujar, si no la onda iba adelantada
+            let sr_mic = tr.r.sr.max(1) as f32;
+            let salto = tr.precuenta_s + self.settings.latency_ms / 1000.0 + tr.r.retraso as f32 / sr_mic;
             let w = if tr.looped { tr.region.map(|r| (r.1 - r.0) as f32).unwrap_or(16.0) } else { (now as f32 - s0).max(0.5) };
             let r = Rect::from_min_size(Pos2::new(org.x + s0 * spx, org.y + track as f32 * TH + 2.0), Vec2::new(w * spx, TH - 4.0));
             painter.rect(r, 4, Color32::from_gray(28), Stroke::new(1.5, RED), StrokeKind::Inside);
             // forma de onda en vivo: en bucle se ve la vuelta actual
             let px_s = spx / self.p.step_secs() as f32;
-            let grabado = self.rec_secs();
+            let grabado = (self.rec_secs() - salto).max(0.0);
             let (desde, hasta) = if tr.looped {
                 let vuelta = w * self.p.step_secs() as f32;
                 let k = (grabado / vuelta.max(0.01)).floor();
                 (k * vuelta, grabado)
             } else {
-                (0.0, grabado)
+                // nunca más allá del borde del clip (la onda llega por tramos y el borde avanza suave)
+                (0.0, grabado.min(w * self.p.step_secs() as f32))
             };
-            self.rec_draw(&painter.with_clip_rect(r.intersect(painter.clip_rect())), r, px_s, desde, hasta);
+            self.rec_draw(&painter.with_clip_rect(r.intersect(painter.clip_rect())), r, px_s, desde + salto, hasta + salto);
             let vueltas = if tr.looped { format!(" · toma {}", (grabado / (w * self.p.step_secs() as f32).max(0.01)).floor() as u32 + 1) } else { String::new() };
             painter.with_clip_rect(r.intersect(painter.clip_rect())).text(r.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, format!("GRABANDO{vueltas}"), FontId::proportional(11.0), Color32::WHITE);
         }
@@ -1504,8 +1669,11 @@ impl StudioApp {
             }
         }
         // cabezal
-        if self.song_mode && self.playing() {
-            let x = org.x + (self.status.pos() / 16.0) as f32 * bw;
+        // (también mientras el cabezal vuelve animado, así la vista lo acompaña de regreso)
+        let volviendo = self.cab_anim[0].is_some() && !self.pl_scrub;
+        if self.song_mode && (self.playing() || volviendo) {
+            let pasos_vista = if self.playing() && !volviendo { self.pos_suave() as f32 } else { self.cab_ult[0] };
+            let x = org.x + pasos_vista / 16.0 * bw;
             // la vista sigue a la canción como una cinta: cuando el cabezal pasa el tercio de lo visible,
             // se queda ahí y la playlist corre debajo un poquito en cada cuadro (sin saltos, suave también
             // en el teléfono). Si el cabezal queda fuera de la vista (por ejemplo al volver al inicio de un
@@ -1557,6 +1725,16 @@ impl StudioApp {
                 let on = self.p.loop_on || self.p.punch;
                 let col = if self.p.punch { Color32::from_rgb(200, 70, 70) } else { ACCENT };
                 painter.rect_filled(Rect::from_min_max(Pos2::new(x0, regla.top() + 3.0), Pos2::new(x1, regla.bottom() - 3.0)), 3, col.gamma_multiply(if on { 0.55 } else { 0.18 }));
+                if self.plat.mobile {
+                    // teléfono: agarraderas visibles en cada borde (se agarran con el dedo)
+                    for xb in [x0, x1] {
+                        let h = Rect::from_center_size(Pos2::new(xb, regla.center().y), Vec2::new(10.0, regla.height() - 4.0));
+                        painter.rect_filled(h, 4, if on { Color32::WHITE } else { Color32::from_gray(150) });
+                        for k in [-2.0f32, 2.0] {
+                            painter.vline(xb + k * 0.6, (h.center().y - 5.0)..=(h.center().y + 5.0), Stroke::new(1.0, Color32::from_gray(60)));
+                        }
+                    }
+                }
             }
             for b in 0..bars {
                 let x = org.x + b as f32 * bw;
@@ -1571,7 +1749,8 @@ impl StudioApp {
             }
             // el cabezal: siempre a la vista (sonando, donde va; parado, desde donde va a sonar)
             let sonando = self.song_mode && self.playing() && !self.pl_scrub;
-            let pasos = if sonando { self.status.pos() as f32 } else { self.play_from as f32 };
+            let objetivo = if sonando { self.pos_suave() as f32 } else { self.play_from as f32 };
+            let pasos = self.cabezal_suave(ui.ctx(), 0, objetivo, self.pl_scrub);
             let x = org.x + pasos * spx;
             let col = if sonando { Color32::WHITE } else { ACCENT2 };
             if x >= org.x - 1.0 {
@@ -1717,9 +1896,13 @@ impl StudioApp {
                     let hay = self.p.loop_b > self.p.loop_a;
                     let (a0, b0) = (self.p.loop_a, self.p.loop_b);
                     self.snap();
-                    self.pl_drag = Some(if hay && (pos.x - x0).abs() <= 7.0 {
+                    // con el dedo los bordes se agarran desde más lejos (el más cercano gana)
+                    let borde = if movil { 22.0f32.min((x1 - x0) / 3.0).max(7.0) } else { 7.0 };
+                    let cerca0 = (pos.x - x0).abs() <= borde && (pos.x - x0).abs() <= (pos.x - x1).abs();
+                    let cerca1 = (pos.x - x1).abs() <= borde;
+                    self.pl_drag = Some(if hay && cerca0 {
                         PlDrag::LoopMod { modo: 1, a0, b0, x0: bar_f }
-                    } else if hay && (pos.x - x1).abs() <= 7.0 {
+                    } else if hay && cerca1 {
                         PlDrag::LoopMod { modo: 2, a0, b0, x0: bar_f }
                     } else if hay && pos.x > x0 && pos.x < x1 {
                         PlDrag::LoopMod { modo: 0, a0, b0, x0: bar_f }
@@ -2267,26 +2450,138 @@ impl StudioApp {
         }
     }
 
+    /// Opciones de una pista (botón «⋮» de su cabecera): volumen, paneo, volumen del canal de audio
+    /// y acciones. Igual en PC y teléfono (botones más altos en el teléfono).
+    pub(super) fn menu_pista(&mut self, ctx: &egui::Context) {
+        let Some((t, pos, abierto)) = self.pl_menu_pista else { return };
+        if t as usize >= self.p.tracks.len() {
+            self.pl_menu_pista = None;
+            return;
+        }
+        self.pl_menu_pista = Some((t, pos, abierto + 1));
+        let movil = self.plat.mobile;
+        let alto = if movil { 38.0 } else { 26.0 };
+        let mut cerrar = false;
+        let area = egui::Area::new(egui::Id::new("menu_pista")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
+            Frame::menu(ui.style()).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_width(300.0);
+                // si no entra en la pantalla (teléfono), se desliza
+                let alto_max = (ctx.content_rect().bottom() - pos.y - 30.0).max(240.0);
+                egui::ScrollArea::vertical().max_height(alto_max).auto_shrink([true, true]).show(ui, |ui| {
+                ui.set_width(300.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{:02}  {}", t + 1, self.p.tracks[t as usize])).strong().size(15.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("Cerrar").small()).frame(false).min_size(Vec2::new(alto, alto))).clicked() {
+                            cerrar = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                self.fila_volumen_pista(ui, t, 150.0);
+                self.fila_paneo_pista(ui, t, 150.0);
+                // canales de audio que suenan en esta pista (grabaciones, audios importados)
+                let mut canales: Vec<u32> = self.p.audio_clips.iter().filter(|c| c.track == t).map(|c| c.ch).collect();
+                canales.sort();
+                canales.dedup();
+                for ch in canales {
+                    let nombre = self.p.channel(ch).map(|c| c.name.clone()).unwrap_or_default();
+                    ui.label(RichText::new(format!("Canal «{nombre}»")).small().color(DIM));
+                    self.fila_volumen_canal(ui, ch, 150.0);
+                }
+                ui.separator();
+                let pista = self.p.pista(t as usize);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 8.0) / 2.0;
+                    if ui.add(egui::Button::selectable(pista.mute, "Silenciar").min_size(Vec2::new(w, alto))).clicked() {
+                        self.snap();
+                        self.p.pista_mut(t as usize).mute = !pista.mute;
+                        self.send();
+                    }
+                    if ui.add(egui::Button::selectable(pista.solo, "Solo").min_size(Vec2::new(w, alto))).clicked() {
+                        self.snap();
+                        self.p.pista_mut(t as usize).solo = !pista.solo;
+                        self.send();
+                    }
+                });
+                let boton = |ui: &mut Ui, txt: &str| ui.add(egui::Button::new(txt).min_size(Vec2::new(ui.available_width(), alto))).clicked();
+                if boton(ui, "Renombrar") {
+                    self.pl_renombrar = Some((t, self.p.tracks[t as usize].clone(), true));
+                    cerrar = true;
+                }
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 16.0) / 3.0;
+                    if ui.add_enabled(t > 0, egui::Button::new("Subir").min_size(Vec2::new(w, alto))).clicked() {
+                        self.mover_pista(t, -1);
+                        cerrar = true;
+                    }
+                    if ui.add_enabled((t as usize) + 1 < self.p.tracks.len(), egui::Button::new("Bajar").min_size(Vec2::new(w, alto))).clicked() {
+                        self.mover_pista(t, 1);
+                        cerrar = true;
+                    }
+                    if ui.add(egui::Button::new("Duplicar").min_size(Vec2::new(w, alto))).clicked() {
+                        self.duplicar_pista(t);
+                        cerrar = true;
+                    }
+                });
+                self.menu_pista_extra(ui, t, &mut cerrar);
+                ui.separator();
+                if ui.add(egui::Button::new(RichText::new("Borrar pista").color(RED)).min_size(Vec2::new(ui.available_width(), alto))).clicked() {
+                    self.borrar_pista(t);
+                    cerrar = true;
+                }
+                });
+            });
+        });
+        let fuera = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area.response.rect.contains(p));
+        if cerrar || (fuera && abierto > 1) || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.pl_menu_pista = None;
+        }
+    }
+
     /// Menú contextual de un clip de la playlist.
     pub(super) fn playlist_menu(&mut self, ctx: &egui::Context) {
         let Some(m) = &mut self.pl_menu else { return };
         m.opened += 1;
         let (kind, id, idx, pos, step, opened) = (m.kind, m.id, m.idx, m.pos, m.step, m.opened);
         let mut close = false;
-        let area = egui::Area::new(egui::Id::new("plmenu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| desplazable(ui, |ui| {
-            Frame::menu(ui.style()).show(ui, |ui| {
-                ui.set_min_width(190.0);
+        let movil = self.plat.mobile;
+        let alto = if movil { 36.0 } else { 24.0 };
+        let ancho = 320.0;
+        // botón de menú: todo el ancho y el texto a la izquierda (así la lista queda pareja)
+        let item = |ui: &mut Ui, txt: &str| -> bool { ui.add(egui::Button::new(txt).frame(false).min_size(Vec2::new(ui.available_width(), alto)).right_text("")).clicked() };
+        let item_sel = |ui: &mut Ui, on: bool, txt: &str| -> bool {
+            let r = ui.add(egui::Button::new(txt).frame(false).min_size(Vec2::new(ui.available_width(), alto)).right_text(""));
+            // a la derecha: un interruptor chiquito que muestra si está prendido
+            let c = Pos2::new(r.rect.right() - 18.0, r.rect.center().y);
+            let caja = Rect::from_center_size(c, Vec2::new(26.0, 14.0));
+            ui.painter().rect_filled(caja, 7, if on { ACCENT } else { Color32::from_gray(60) });
+            ui.painter().circle_filled(Pos2::new(if on { caja.right() - 7.0 } else { caja.left() + 7.0 }, c.y), 5.0, Color32::WHITE);
+            r.clicked()
+        };
+        let titulo = |ui: &mut Ui, txt: &str| {
+            ui.add_space(4.0);
+            ui.label(RichText::new(txt).small().strong().color(DIM));
+        };
+        let area = egui::Area::new(egui::Id::new("plmenu")).fixed_pos(pos).constrain(true).order(egui::Order::Foreground).show(ctx, |ui| {
+            Frame::menu(ui.style()).inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ancho);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // alto que queda debajo del clic: si es poco, el menú se desplaza por dentro
+                let alto_max = (ctx.content_rect().bottom() - pos.y - 24.0).max(280.0);
+                egui::ScrollArea::vertical().max_height(alto_max).min_scrolled_height(alto_max).auto_shrink([true, true]).show(ui, |ui| {
+                ui.set_width(ancho);
                 if self.menu_portapapeles(ui, kind, idx, step) {
                     close = true;
                     return;
                 }
                 match kind {
                     Kind::Pat => {
-                        if ui.button("Editar patrón").clicked() {
+                        if item(ui, "Editar patrón") {
                             self.select_pat(id);
                             close = true;
                         }
-                        if ui.button("Duplicar a la derecha").clicked() {
+                        if item(ui, "Duplicar a la derecha") {
                             if let Some(c) = self.p.playlist.get(idx).copied() {
                                 let bars = self.p.pattern(c.pat).map(|p| p.bars).unwrap_or(1);
                                 self.snap();
@@ -2295,7 +2590,12 @@ impl StudioApp {
                             }
                             close = true;
                         }
-                        if ui.button("Borrar clip").clicked() {
+                        if let Some(t) = self.p.playlist.get(idx).map(|c| c.track) {
+                            ui.separator();
+                            self.fila_volumen_pista(ui, t, 140.0);
+                            ui.separator();
+                        }
+                        if ui.add(egui::Button::new(RichText::new("Borrar clip").color(RED)).frame(false).min_size(Vec2::new(ui.available_width(), alto)).right_text("")).clicked() {
                             if idx < self.p.playlist.len() {
                                 self.snap();
                                 self.p.playlist.remove(idx);
@@ -2309,62 +2609,42 @@ impl StudioApp {
                             close = true;
                             return;
                         };
-                        ui.label(RichText::new(c.file()).small().color(DIM));
-                        if c.takes.len() > 1 {
-                            ui.label(RichText::new("TOMAS (comping)").small().color(DIM));
-                            for (i, t) in c.takes.iter().enumerate() {
-                                if ui.add(egui::Button::selectable(i == c.active, format!("Toma {} — {}", i + 1, t.chars().take(26).collect::<String>()))).clicked() {
-                                    self.edit_clip(id, |x| x.active = i);
-                                    close = true;
-                                }
-                            }
-                            ui.separator();
-                        }
-                        ui.label(RichText::new("AFINAR LA VOZ (NN TUNE)").small().color(DIM));
+                        ui.add(egui::Label::new(RichText::new(c.file()).strong()).truncate());
+                        // ---- volumen y tono
+                        titulo(ui, "VOLUMEN");
+                        self.fila_volumen_clip(ui, id, 140.0);
+                        self.fila_volumen_pista(ui, c.track, 140.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Natural").on_hover_text("Corrige las notas desafinadas sin que se note").clicked() {
-                                let tp = TuneP { estilo: 1, speed: 0.6, ..self.tune_params() };
-                                self.afinar_clip(id, tp);
-                                close = true;
+                            ui.add_sized([86.0, alto], egui::Label::new(RichText::new("Tono").color(DIM)));
+                            let b = Vec2::new(alto + 10.0, alto);
+                            if ui.add(egui::Button::new("−").min_size(b)).on_hover_text("Un semitono más grave").clicked() {
+                                self.edit_clip(id, |x| x.pitch -= 1.0);
                             }
-                            if ui.button("Efecto robot").on_hover_text("Corrección instantánea: el sonido típico del autotune").clicked() {
-                                let tp = TuneP { estilo: 2, ..self.tune_params() };
-                                self.afinar_clip(id, tp);
-                                close = true;
+                            ui.add_sized([62.0, alto], egui::Label::new(RichText::new(if c.pitch == 0.0 { "original".to_string() } else { format!("{:+.0} st", c.pitch) }).strong()));
+                            if ui.add(egui::Button::new("+").min_size(b)).on_hover_text("Un semitono más agudo").clicked() {
+                                self.edit_clip(id, |x| x.pitch += 1.0);
                             }
-                            if ui.button("Como en el panel").on_hover_text("Con el estilo, la escala y la intensidad del panel Micrófono").clicked() {
-                                let tp = self.tune_params();
-                                self.afinar_clip(id, tp);
-                                close = true;
+                            if c.pitch != 0.0 && ui.add(egui::Button::new("0").min_size(b)).on_hover_text("Tono original").clicked() {
+                                self.edit_clip(id, |x| x.pitch = 0.0);
                             }
                         });
-                        if ui.button("Retune: editar nota por nota…").on_hover_text("Mueve cada nota de la voz a mano, como en un editor de afinación").clicked() {
-                            self.abrir_retune(id);
-                            close = true;
-                        }
-                        ui.label(RichText::new("CREAR ARMONÍA (DUPLICA LA TOMA EN OTRA PISTA)").small().color(DIM));
-                        ui.horizontal_wrapped(|ui| {
-                            for (n, k, semis, ayuda) in [
-                                ("Tercera arriba", 2, None, "La armonía más común: suena dulce y llena"),
-                                ("Tercera abajo", -2, None, "Una voz más grave que acompaña"),
-                                ("Quinta arriba", 4, None, "Armonía abierta, muy usada en coros"),
-                                ("Octava arriba", 0, Some(12), "Tu voz una octava más aguda, para doblar"),
-                                ("Octava abajo", 0, Some(-12), "Tu voz una octava más grave, para dar cuerpo"),
-                            ] {
-                                if ui.button(n).on_hover_text(format!("{ayuda} · en la escala de {}", self.tune_key_label())).clicked() {
-                                    self.crear_armonia(id, n, k, semis);
-                                    close = true;
-                                }
-                            }
-                        });
-                        ui.label(RichText::new(format!("Tonalidad: {}", self.tune_key_label())).small().color(DIM));
                         ui.separator();
-                        if step > c.start && step < c.start + c.len && ui.button(format!("Cortar aquí (compás {}.{})", step / 16 + 1, (step % 16) / 4 + 1)).clicked() {
+                        // ---- edición
+                        titulo(ui, "EDITAR");
+                        if step > c.start && step < c.start + c.len && item(ui, &format!("Cortar aquí (compás {}.{})", step / 16 + 1, (step % 16) / 4 + 1)) {
                             self.split_clip(id, step);
                             close = true;
                         }
+                        if item(ui, "Normalizar (subir al máximo sin saturar)") {
+                            self.normalizar_clip(id);
+                            close = true;
+                        }
+                        if item(ui, "Recortar silencio del principio y del final") {
+                            self.recortar_silencio(id);
+                            close = true;
+                        }
                         let fit = c.bpm > 0.0;
-                        if ui.add(egui::Button::selectable(fit, "Ajustar al tempo del proyecto")).clicked() {
+                        if item_sel(ui, fit, "Ajustar al tempo del proyecto") {
                             let secs = self.wave_peaks.get(c.file()).map(|w| w.1).unwrap_or(4.0);
                             let guess = media::guess_bpm(c.file(), secs);
                             let bpm = self.p.bpm;
@@ -2379,65 +2659,91 @@ impl StudioApp {
                             });
                             close = true;
                         }
-                        ui.horizontal(|ui| {
-                            ui.label("Tono");
-                            if ui.button("-1").clicked() {
-                                self.edit_clip(id, |x| x.pitch -= 1.0);
-                            }
-                            if ui.button("+1").clicked() {
-                                self.edit_clip(id, |x| x.pitch += 1.0);
-                            }
-                            if ui.button("0").clicked() {
-                                self.edit_clip(id, |x| x.pitch = 0.0);
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Ganancia");
-                            if ui.button("-3 dB").clicked() {
-                                self.edit_clip(id, |x| x.gain *= 0.708);
-                            }
-                            if ui.button("+3 dB").clicked() {
-                                self.edit_clip(id, |x| x.gain = (x.gain * 1.413).min(4.0));
-                            }
-                        });
-                        if ui.button("Normalizar (subir al máximo sin saturar)").clicked() {
-                            self.normalizar_clip(id);
-                            close = true;
-                        }
-                        if ui.button("Recortar silencio del principio y del final").clicked() {
-                            self.recortar_silencio(id);
-                            close = true;
-                        }
-                        if ui.add(egui::Button::selectable(c.reverse, "Invertir (al revés)")).clicked() {
+                        if item_sel(ui, c.reverse, "Invertir (al revés)") {
                             self.edit_clip(id, |x| x.reverse = !x.reverse);
                             close = true;
                         }
-                        if ui.add(egui::Button::selectable(c.fade_in > 0.0 || c.fade_out > 0.0, "Fundidos de entrada y salida")).clicked() {
-                            let on = c.fade_in > 0.0 || c.fade_out > 0.0;
+                        let con_fundidos = c.fade_in > 0.0 || c.fade_out > 0.0;
+                        if item_sel(ui, con_fundidos, "Fundidos de entrada y salida") {
                             self.edit_clip(id, |x| {
-                                x.fade_in = if on { 0.0 } else { 0.08 };
-                                x.fade_out = if on { 0.0 } else { 0.25 };
+                                x.fade_in = if con_fundidos { 0.0 } else { 0.08 };
+                                x.fade_out = if con_fundidos { 0.0 } else { 0.25 };
                             });
                             close = true;
                         }
-                        if ui.button("Propiedades…").clicked() {
+                        ui.separator();
+                        // ---- voz: plegadas para que el menú no sea eterno
+                        egui::CollapsingHeader::new(RichText::new("Afinar la voz (NN Tune)").strong()).id_salt("plm_tune").show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add(egui::Button::new("Natural").min_size(Vec2::new(0.0, alto))).on_hover_text("Corrige las notas desafinadas sin que se note").clicked() {
+                                    let tp = TuneP { estilo: 1, speed: 0.6, ..self.tune_params() };
+                                    self.afinar_clip(id, tp);
+                                    close = true;
+                                }
+                                if ui.add(egui::Button::new("Efecto robot").min_size(Vec2::new(0.0, alto))).on_hover_text("Corrección instantánea: el sonido típico del autotune").clicked() {
+                                    let tp = TuneP { estilo: 2, ..self.tune_params() };
+                                    self.afinar_clip(id, tp);
+                                    close = true;
+                                }
+                                if ui.add(egui::Button::new("Como en el panel").min_size(Vec2::new(0.0, alto))).on_hover_text("Con el estilo, la escala y la intensidad del panel Micrófono").clicked() {
+                                    let tp = self.tune_params();
+                                    self.afinar_clip(id, tp);
+                                    close = true;
+                                }
+                            });
+                            if item(ui, "Retune: editar nota por nota…") {
+                                self.abrir_retune(id);
+                                close = true;
+                            }
+                            ui.label(RichText::new(format!("Tonalidad: {}", self.tune_key_label())).small().color(DIM));
+                        });
+                        egui::CollapsingHeader::new(RichText::new("Crear armonía").strong()).id_salt("plm_armonia").show(ui, |ui| {
+                            ui.label(RichText::new("Duplica la toma en otra pista, afinada en la escala.").small().color(DIM));
+                            ui.horizontal_wrapped(|ui| {
+                                for (n, k, semis, ayuda) in [
+                                    ("Tercera arriba", 2, None, "La armonía más común: suena dulce y llena"),
+                                    ("Tercera abajo", -2, None, "Una voz más grave que acompaña"),
+                                    ("Quinta arriba", 4, None, "Armonía abierta, muy usada en coros"),
+                                    ("Octava arriba", 0, Some(12), "Tu voz una octava más aguda, para doblar"),
+                                    ("Octava abajo", 0, Some(-12), "Tu voz una octava más grave, para dar cuerpo"),
+                                ] {
+                                    if ui.add(egui::Button::new(n).min_size(Vec2::new(0.0, alto))).on_hover_text(format!("{ayuda} · en la escala de {}", self.tune_key_label())).clicked() {
+                                        self.crear_armonia(id, n, k, semis);
+                                        close = true;
+                                    }
+                                }
+                            });
+                        });
+                        self.menu_herramientas_clip(ui, id, &mut close);
+                        if c.takes.len() > 1 {
+                            egui::CollapsingHeader::new(RichText::new(format!("Tomas ({})", c.takes.len())).strong()).id_salt("plm_tomas").show(ui, |ui| {
+                                for (i, t) in c.takes.iter().enumerate() {
+                                    if item_sel(ui, i == c.active, &format!("Toma {} — {}", i + 1, t.chars().take(24).collect::<String>())) {
+                                        self.edit_clip(id, |x| x.active = i);
+                                        close = true;
+                                    }
+                                }
+                            });
+                        }
+                        ui.separator();
+                        if item(ui, "Propiedades…") {
                             self.open_win(Win::Clip(id));
                             close = true;
                         }
-                        if ui.button("Abrir en NN Sampler").clicked() {
+                        if item(ui, "Abrir en NN Sampler") {
                             if let Some(p) = media::resolve(&self.plat.data_dir, c.file()) {
                                 self.import_to_rack(&p);
                             }
                             close = true;
                         }
-                        if ui.button("Duplicar a la derecha").clicked() {
+                        if item(ui, "Duplicar a la derecha") {
                             self.snap();
                             let nid = self.p.new_id();
                             self.p.audio_clips.push(AudioClip { id: nid, start: c.start + c.len, ..c.clone() });
                             self.send();
                             close = true;
                         }
-                        if ui.button("Borrar clip").clicked() {
+                        if ui.add(egui::Button::new(RichText::new("Borrar clip").color(RED)).frame(false).min_size(Vec2::new(ui.available_width(), alto)).right_text("")).clicked() {
                             self.snap();
                             self.p.audio_clips.retain(|x| x.id != id);
                             self.send();
@@ -2445,11 +2751,11 @@ impl StudioApp {
                         }
                     }
                     Kind::Auto => {
-                        if ui.button("Editar curva…").clicked() {
+                        if item(ui, "Editar curva…") {
                             self.open_win(Win::Auto(id));
                             close = true;
                         }
-                        if ui.button("Duplicar a la derecha").clicked() {
+                        if item(ui, "Duplicar a la derecha") {
                             if let Some(c) = self.p.auto_clip(id).cloned() {
                                 self.snap();
                                 let nid = self.p.new_id();
@@ -2458,7 +2764,7 @@ impl StudioApp {
                             }
                             close = true;
                         }
-                        if ui.button("Borrar automatización").clicked() {
+                        if ui.add(egui::Button::new(RichText::new("Borrar automatización").color(RED)).frame(false).min_size(Vec2::new(ui.available_width(), alto)).right_text("")).clicked() {
                             self.snap();
                             self.p.autos.retain(|x| x.id != id);
                             self.send();
@@ -2466,8 +2772,9 @@ impl StudioApp {
                         }
                     }
                 }
+                });
             });
-        }));
+        });
         let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area.response.rect.contains(p));
         if close || (outside && opened > 1) || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.pl_menu = None;
@@ -2572,6 +2879,87 @@ impl StudioApp {
             c.len = c.len.max(1);
         }
         self.send();
+    }
+
+    /// Fila «Volumen del clip» con deslizador (menú del clip en PC y teléfono).
+    pub(super) fn fila_volumen_clip(&mut self, ui: &mut Ui, id: u32, ancho: f32) {
+        let Some(mut g) = self.p.audio_clip(id).map(|c| c.gain) else { return };
+        let alto = if self.plat.mobile { 34.0 } else { 24.0 };
+        ui.horizontal(|ui| {
+            ui.add_sized([86.0, alto], egui::Label::new(RichText::new("Vol. del clip").color(DIM)));
+            let (cambio, empezo) = deslizador_vol(ui, &mut g, 4.0, ancho, alto);
+            if empezo {
+                self.snap();
+            }
+            if cambio {
+                if let Some(c) = self.p.audio_clips.iter_mut().find(|c| c.id == id) {
+                    c.gain = g;
+                }
+                self.send();
+            }
+            ui.label(RichText::new(texto_db(g)).monospace().small());
+        });
+    }
+
+    /// Fila «Volumen de la pista» con deslizador (vale para todo lo que suena en esa pista).
+    pub(super) fn fila_volumen_pista(&mut self, ui: &mut Ui, t: u32, ancho: f32) {
+        let mut v = self.p.pista(t as usize).vol;
+        let alto = if self.plat.mobile { 34.0 } else { 24.0 };
+        ui.horizontal(|ui| {
+            ui.add_sized([86.0, alto], egui::Label::new(RichText::new("Vol. pista").color(DIM)));
+            let (cambio, empezo) = deslizador_vol(ui, &mut v, 1.5, ancho, alto);
+            if empezo {
+                self.snap();
+            }
+            if cambio {
+                self.p.pista_mut(t as usize).vol = v;
+                self.send();
+            }
+            ui.label(RichText::new(texto_db(v)).monospace().small());
+        });
+    }
+
+    /// Fila de paneo de la pista.
+    pub(super) fn fila_paneo_pista(&mut self, ui: &mut Ui, t: u32, ancho: f32) {
+        let mut pan = self.p.pista(t as usize).pan;
+        let alto = if self.plat.mobile { 34.0 } else { 24.0 };
+        ui.horizontal(|ui| {
+            ui.add_sized([86.0, alto], egui::Label::new(RichText::new("Paneo").color(DIM)));
+            ui.spacing_mut().slider_width = ancho - 16.0;
+            let r = ui.add(egui::Slider::new(&mut pan, -1.0..=1.0).show_value(false));
+            if r.drag_started() || (r.changed() && !r.dragged()) {
+                self.snap();
+            }
+            if r.double_clicked() {
+                pan = 0.0;
+            }
+            if pan != self.p.pista(t as usize).pan {
+                self.p.pista_mut(t as usize).pan = pan;
+                self.send();
+            }
+            let txt = if pan.abs() < 0.01 { "centro".to_string() } else if pan < 0.0 { format!("{:.0} % izq.", -pan * 100.0) } else { format!("{:.0} % der.", pan * 100.0) };
+            ui.label(RichText::new(txt).small());
+        });
+    }
+
+    /// Fila del volumen de un canal (el del mezclador).
+    pub(super) fn fila_volumen_canal(&mut self, ui: &mut Ui, ch: u32, ancho: f32) {
+        let Some(mut v) = self.p.channel(ch).map(|c| c.vol) else { return };
+        let alto = if self.plat.mobile { 34.0 } else { 24.0 };
+        ui.horizontal(|ui| {
+            ui.add_sized([86.0, alto], egui::Label::new(RichText::new("Vol. canal").color(DIM)));
+            let (cambio, empezo) = deslizador_vol(ui, &mut v, 1.2, ancho, alto);
+            if empezo {
+                self.snap();
+            }
+            if cambio {
+                if let Some(c) = self.p.channel_mut(ch) {
+                    c.vol = v;
+                }
+                self.send();
+            }
+            ui.label(RichText::new(texto_db(v)).monospace().small());
+        });
     }
 
     /// Sube la ganancia del clip para que su pico quede justo debajo del máximo.
@@ -3150,7 +3538,16 @@ impl StudioApp {
             self.msg = "No hay salida de audio.".into();
             return;
         }
+        // grabación multipista: si hay pistas de audio armadas, graban todas a la vez
+        let armados: Vec<u32> = self.p.channels.iter().filter(|c| c.armado && c.inst == Inst::Audio).map(|c| c.id).collect();
         let ch = match self.p.channel(self.sel_ch) {
+            _ if !armados.is_empty() => {
+                if armados.contains(&self.sel_ch) {
+                    self.sel_ch
+                } else {
+                    armados[0]
+                }
+            }
             Some(c) if c.inst == Inst::Audio => c.id,
             Some(c) if c.inst == Inst::Vocal => {
                 let id = c.id;
@@ -3178,7 +3575,17 @@ impl StudioApp {
         };
         self.mic_mon = None;
         self.ruido_sync();
-        match audio::record(self.status.clone(), &self.settings.entrada, true, self.settings.canal_entrada as usize) {
+        let canal_de = |s: &Self, id: u32| -> usize { s.p.channel(id).map(|c| c.entrada).filter(|e| *e > 0).map(|e| e as usize).unwrap_or(s.settings.canal_entrada as usize) };
+        let canal = canal_de(self, ch);
+        // las otras pistas armadas abren su propia entrada (sin alimentar lo que te escuchas)
+        let mut extra = vec![];
+        for &o in armados.iter().filter(|&&o| o != ch) {
+            match audio::record_con(self.status.clone(), &self.settings.entrada, true, canal_de(self, o), false) {
+                Ok(r) => extra.push((o, r)),
+                Err(e) => self.msg = format!("No se pudo abrir la entrada de «{}»: {e}", self.p.channel(o).map(|c| c.name.clone()).unwrap_or_default()),
+            }
+        }
+        match audio::record(self.status.clone(), &self.settings.entrada, true, canal) {
             Ok(r) => {
                 if self.settings.metro_grabar {
                     self.cmd(Cmd::Metronome(true));
@@ -3199,9 +3606,30 @@ impl StudioApp {
                 let track = self.p.audio_clips.iter().find(|c| c.ch == ch && c.start >= from).map(|c| c.track).unwrap_or_else(|| self.free_track(from, fin - from));
                 self.ensure_tracks(track + 1);
                 self.rec_track = Some(TrackRec { r, ch, from, region, looped, started: Instant::now(), track, precuenta_s });
+                // carriles de las otras pistas armadas: el suyo si ya grabaron, si no uno libre debajo
+                let mut usados = vec![track];
+                for (o, r) in extra {
+                    let t = match self.p.audio_clips.iter().find(|c| c.ch == o).map(|c| c.track).filter(|t| !usados.contains(t)) {
+                        Some(t) => t,
+                        None => {
+                            let mut t = self.free_track(from, fin - from);
+                            while usados.contains(&t) {
+                                t += 1;
+                            }
+                            t
+                        }
+                    };
+                    usados.push(t);
+                    self.ensure_tracks(t + 1);
+                    self.rec_extra.push(TrackRec { r, ch: o, from, region, looped, started: Instant::now(), track: t, precuenta_s });
+                }
+                let n_extra = self.rec_extra.len();
                 // después de guardar la grabación: así la escucha usa este micrófono y no abre otro
                 self.escucha_sync();
                 self.msg = if looped { "Grabando en bucle: cada vuelta es una toma. Espacio o Detener para terminar.".into() } else if region.is_some() { "Grabando con punch: solo se guarda la región marcada.".into() } else { "Grabando en la pista de audio… Espacio o Detener para terminar.".into() };
+                if n_extra > 0 {
+                    self.msg = format!("Grabando {} pistas a la vez (multipista)… Espacio o Detener para terminar.", n_extra + 1);
+                }
             }
             Err(e) => self.msg = format!("No se pudo grabar: {e}"),
         }
@@ -3209,10 +3637,33 @@ impl StudioApp {
 
     pub(super) fn rec_track_stop(&mut self) {
         let Some(tr) = self.rec_track.take() else { return };
+        let extra = std::mem::take(&mut self.rec_extra);
         self.cmd(Cmd::Stop);
         self.cmd(Cmd::Metronome(self.metro));
         self.escucha_sync();
         self.status.playing.store(false, Ordering::Relaxed);
+        let ts = now_secs();
+        let n = self.guardar_grabacion(tr, ts);
+        let mut pistas = 1;
+        for e in extra {
+            if self.guardar_grabacion(e, ts) > 0 {
+                pistas += 1;
+            }
+        }
+        if n > 0 {
+            self.msg = if pistas > 1 {
+                format!("{pistas} pistas grabadas a la vez.")
+            } else if n > 1 {
+                format!("{n} tomas grabadas. Clic derecho en el clip para elegir la toma; «Cortar aquí» para combinarlas (comping).")
+            } else {
+                "Toma grabada en la playlist.".into()
+            };
+        }
+        self.send();
+    }
+
+    /// Guarda lo grabado en una pista (tomas y clips). Devuelve cuántas tomas quedaron (0 = nada).
+    fn guardar_grabacion(&mut self, tr: TrackRec, ts: u64) -> usize {
         let sr = tr.r.sr as f32;
         let data = tr.r.buf.lock().map(|b| b.clone()).unwrap_or_default();
         let retraso = tr.r.retraso;
@@ -3251,14 +3702,15 @@ impl StudioApp {
         }
         if pieces.is_empty() {
             self.msg = "La grabación quedó vacía o demasiado corta.".into();
-            return;
+            return 0;
         }
         let dir = self.plat.data_dir.join("audio");
         let _ = std::fs::create_dir_all(&dir);
         self.snap();
-        let ts = now_secs();
         let n = pieces.len();
-        let nivelar = self.settings.nivelar_grabacion;
+        // la guitarra y el bajo se guardan tal cual (sin el nivelador de la voz)
+        let directo = self.p.channel(tr.ch).map(|c| c.directo > 0).unwrap_or(false);
+        let nivelar = self.settings.nivelar_grabacion && !directo;
         for (k, (start, len, audio_data)) in pieces.into_iter().enumerate() {
             let name = format!("grabacion_{}_{}_{}.wav", tr.ch, ts, k + 1);
             // la toma suena tan fuerte y pareja como te escuchaste
@@ -3266,7 +3718,7 @@ impl StudioApp {
             let b = Buf { ch: 1, sr, data: audio_data };
             if let Err(e) = media::write_wav(&dir.join(&name), &b) {
                 self.msg = format!("No se pudo guardar la toma: {e}");
-                return;
+                return 0;
             }
             let b = Arc::new(b);
             self.wave_peaks.insert(name.clone(), (Arc::new(b.peaks(4000)), b.secs()));
@@ -3285,16 +3737,15 @@ impl StudioApp {
                 }
             }
         }
-        if self.settings.tune_vivo {
+        if self.settings.tune_vivo && !directo {
             let ids: Vec<u32> = self.p.audio_clips.iter().filter(|c| c.ch == tr.ch && c.takes.last().is_some_and(|t| t.starts_with(&format!("grabacion_{}_{}_", tr.ch, ts)))).map(|c| c.id).collect();
             let tp = self.tune_params();
             for id in ids {
                 self.afinar_clip(id, tp);
             }
         }
-        self.msg = if n > 1 { format!("{n} tomas grabadas. Clic derecho en el clip para elegir la toma; «Cortar aquí» para combinarlas (comping).") } else { "Toma grabada en la playlist.".into() };
         let _ = tr.started;
-        self.send();
+        n
     }
 
     // ============================ MIDI ============================
@@ -3324,7 +3775,15 @@ impl StudioApp {
     }
 
     pub(super) fn midi_poll(&mut self) {
+        if !self.midi_rec {
+            self.midi_reemplazo.clear();
+        }
         while let Ok(ev) = self.midi_rx.try_recv() {
+            if let midi::Live::Cc(n, v) = ev {
+                if self.midi_cc(n, v) {
+                    continue;
+                }
+            }
             let Some(c) = self.p.channel(self.sel_ch).cloned() else { continue };
             match ev {
                 midi::Live::On(m, v) => {
@@ -3372,7 +3831,15 @@ impl StudioApp {
         if self.hist.last().is_none_or(|h| h.pattern(pid).and_then(|p| p.notes.get(&ch)) == self.p.pattern(pid).and_then(|p| p.notes.get(&ch))) {
             self.snap();
         }
+        // sin overdub: la primera nota de esta grabación vacía lo que el canal tenía en el patrón
+        let reemplazar = !self.settings.midi_overdub && self.midi_reemplazo.insert((pid, ch));
         if let Some(p) = self.p.pattern_mut(pid) {
+            if reemplazar {
+                p.notes.remove(&ch);
+                if let Some(a) = p.steps.get_mut(&ch) {
+                    a.iter_mut().for_each(|x| *x = 0.0);
+                }
+            }
             let n = p.len_steps();
             if c.inst.uses_steps() && !c.inst.melodic() || c.inst.is_drum() {
                 let s = (start.round() as u32) % n;
@@ -4425,16 +4892,62 @@ pub(super) fn sc_sources(p: &Project, me: u32) -> Vec<(u32, String)> {
 }
 
 
+/// Deslizador de volumen en dB (lineal de 0 a `max`). Doble clic: vuelve a 0 dB.
+/// Devuelve (cambió, empezó a moverse) para guardar el «deshacer» una sola vez por arrastre.
+pub(super) fn deslizador_vol(ui: &mut Ui, v: &mut f32, max: f32, ancho: f32, alto: f32) -> (bool, bool) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ancho, alto), Sense::click_and_drag());
+    let mut cambio = false;
+    let empezo = resp.drag_started() || resp.clicked() || resp.double_clicked();
+    if resp.double_clicked() {
+        *v = 1.0;
+        cambio = true;
+    } else if resp.dragged() || resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            // escala con raíz: los volúmenes bajos tienen más recorrido
+            let f = ((p.x - r.left() - 8.0) / (r.width() - 16.0)).clamp(0.0, 1.0);
+            let nv = (f * f) * max;
+            if (nv - *v).abs() > 1e-5 {
+                *v = nv;
+                cambio = true;
+            }
+        }
+    }
+    let f = (*v / max).clamp(0.0, 1.0).sqrt();
+    let p = ui.painter();
+    let cy = r.center().y;
+    let (x0, x1) = (r.left() + 8.0, r.right() - 8.0);
+    let xk = x0 + f * (x1 - x0);
+    p.line_segment([Pos2::new(x0, cy), Pos2::new(x1, cy)], Stroke::new(4.0, Color32::from_gray(52)));
+    p.line_segment([Pos2::new(x0, cy), Pos2::new(xk, cy)], Stroke::new(4.0, ACCENT));
+    // marca de 0 dB
+    let x_unidad = x0 + (1.0 / max).sqrt() * (x1 - x0);
+    p.vline(x_unidad, (cy - 6.0)..=(cy + 6.0), Stroke::new(1.0, Color32::from_gray(120)));
+    p.circle_filled(Pos2::new(xk, cy), if resp.hovered() || resp.dragged() { 9.0 } else { 8.0 }, Color32::WHITE);
+    resp.on_hover_text("Arrastra para subir o bajar · doble clic: 0 dB");
+    (cambio, empezo)
+}
+
+/// Texto de un volumen lineal en dB.
+pub(super) fn texto_db(v: f32) -> String {
+    if v < 0.0001 { "−∞ dB".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) }
+}
+
+/// La app corre en modo teléfono (se fija al arrancar).
+pub(super) static ES_MOVIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Cursor de mano para mover la vista (Windows no tiene una mano de agarrar: la de egui sale como
 /// flechas en cruz). Se esconde el del sistema y se dibuja una mano blanca con borde negro, abierta
 /// al pasar por encima y cerrada mientras se arrastra.
 pub(super) fn cursor_mano(ctx: &egui::Context, cerrada: bool) {
+    // en el teléfono no hay cursor: la mano quedaba dibujada bajo el dedo
+    if ES_MOVIL.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(c) = ctx.input(|i| i.pointer.latest_pos()) else { return };
     ctx.set_cursor_icon(egui::CursorIcon::None);
     cursor_mano_en(ctx, c, cerrada);
 }
 
-/// Dibuja la mano con el centro de la palma en `c`.
 /// Dibuja la mano con el centro de la palma en `c`.
 fn cursor_mano_en(ctx: &egui::Context, c: Pos2, cerrada: bool) {
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("cursor_mano")));

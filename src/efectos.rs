@@ -1,6 +1,8 @@
 //! Efectos NN: Chorus, Flanger, Phaser, Tremolo, Gate, Bitcrusher, Waveshaper, Tape Stop,
 //! Tape Delay, Trance Delay, compresor multibanda, Spreader y Pitcher.
 //! Cada efecto tiene 4 perillas (0…1) y una mezcla (seco/procesado).
+//! Los amplificadores, pedales, reverbs extra y los de una perilla están en `extra.rs`.
+mod extra;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
@@ -19,6 +21,28 @@ pub enum TipoEfecto {
     Multibanda,
     Spreader,
     Pitcher,
+    // ---- agregados después (guitarra, bajo, voz, reverbs y una perilla)
+    Amplificador,
+    AmpBajo,
+    Gabinete,
+    Overdrive,
+    Fuzz,
+    Distorsion,
+    Octavador,
+    AutoWah,
+    AutoPan,
+    DeEsser,
+    Doblador,
+    Shimmer,
+    Resorte,
+    Grave,
+    Brillo,
+    Pegada,
+    Calido,
+    Sala,
+    Nivelador,
+    Sucio,
+    Eco,
 }
 
 /// Un efecto de la cadena de un canal (o del master).
@@ -31,7 +55,28 @@ pub struct EfectoP {
 }
 
 impl TipoEfecto {
-    pub const TODOS: [TipoEfecto; 13] = [
+    pub const TODOS: [TipoEfecto; 34] = [
+        TipoEfecto::Grave,
+        TipoEfecto::Brillo,
+        TipoEfecto::Pegada,
+        TipoEfecto::Calido,
+        TipoEfecto::Sala,
+        TipoEfecto::Nivelador,
+        TipoEfecto::Sucio,
+        TipoEfecto::Eco,
+        TipoEfecto::Amplificador,
+        TipoEfecto::AmpBajo,
+        TipoEfecto::Gabinete,
+        TipoEfecto::Overdrive,
+        TipoEfecto::Fuzz,
+        TipoEfecto::Distorsion,
+        TipoEfecto::Octavador,
+        TipoEfecto::AutoWah,
+        TipoEfecto::DeEsser,
+        TipoEfecto::Doblador,
+        TipoEfecto::Shimmer,
+        TipoEfecto::Resorte,
+        TipoEfecto::AutoPan,
         TipoEfecto::Chorus,
         TipoEfecto::Flanger,
         TipoEfecto::Phaser,
@@ -61,6 +106,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => "Compresor multibanda",
             TipoEfecto::Spreader => "Spreader (estéreo)",
             TipoEfecto::Pitcher => "Pitcher (tono)",
+            t => t.nombre_extra(),
         }
     }
     pub fn categoria(self) -> &'static str {
@@ -70,6 +116,7 @@ impl TipoEfecto {
             TipoEfecto::Bitcrusher | TipoEfecto::Waveshaper => "Distorsión",
             TipoEfecto::Gate | TipoEfecto::Multibanda => "Dinámica",
             TipoEfecto::Spreader | TipoEfecto::Pitcher => "Estéreo y tono",
+            t => t.categoria_extra(),
         }
     }
     pub fn ayuda(self) -> &'static str {
@@ -87,6 +134,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => "Comprime graves, medios y agudos por separado",
             TipoEfecto::Spreader => "Ensancha el estéreo (y deja los graves al centro)",
             TipoEfecto::Pitcher => "Cambia el tono sin cambiar la velocidad",
+            t => t.ayuda_extra(),
         }
     }
     /// Nombres de las 4 perillas.
@@ -105,6 +153,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => ["Graves", "Medios", "Agudos", "Intensidad"],
             TipoEfecto::Spreader => ["Ancho", "Separación", "Graves al centro", "Salida"],
             TipoEfecto::Pitcher => ["Semitonos", "Ajuste fino", "Suavidad", "Salida"],
+            t => t.perillas_extra(),
         }
     }
     /// Valores iniciales razonables.
@@ -123,6 +172,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => ([0.5, 0.5, 0.5, 0.4], 1.0),
             TipoEfecto::Spreader => ([0.7, 0.3, 1.0, 0.5], 1.0),
             TipoEfecto::Pitcher => ([0.5, 0.5, 0.5, 0.5], 1.0),
+            t => t.defecto_extra(),
         };
         EfectoP { tipo: self, on: true, p, mezcla }
     }
@@ -148,6 +198,7 @@ impl TipoEfecto {
             (TipoEfecto::Pitcher, 0) => format!("{:+} st", semitonos(v)),
             (TipoEfecto::Pitcher, 1) => format!("{:+.0} ¢", (v - 0.5) * 100.0),
             (_, 3) if matches!(self, TipoEfecto::Waveshaper | TipoEfecto::Spreader | TipoEfecto::Pitcher) => format!("{:+.1} dB", (v - 0.5) * 24.0),
+            (t, k) if t.es_extra() => t.valor_extra(k, v),
             _ => format!("{:.0} %", v * 100.0),
         }
     }
@@ -230,6 +281,8 @@ pub struct Proceso {
     benv: [f32; 3],
     // spreader: graves al centro
     lpb: [f32; 2],
+    /// estado de los efectos agregados después (filtros, reverb, envolventes)
+    ex: Box<extra::Extra>,
 }
 
 impl Proceso {
@@ -239,6 +292,10 @@ impl Proceso {
             TipoEfecto::TapeStop => (sr * 4.0) as usize,
             TipoEfecto::Pitcher => (sr * 0.1) as usize,
             TipoEfecto::Chorus | TipoEfecto::Flanger | TipoEfecto::Spreader => (sr * 0.06) as usize,
+            TipoEfecto::Doblador => (sr * 0.08) as usize,
+            TipoEfecto::Shimmer => (sr * 0.12) as usize,
+            TipoEfecto::Resorte => (sr * 0.1) as usize,
+            TipoEfecto::Eco => (sr * 2.2) as usize,
             _ => 4,
         };
         Proceso {
@@ -258,6 +315,7 @@ impl Proceso {
             xo: [[0.0; 2]; 2],
             benv: [0.0; 3],
             lpb: [0.0; 2],
+            ex: Box::new(extra::Extra::new(tipo, sr)),
         }
     }
 
@@ -538,6 +596,7 @@ impl Proceso {
                     r[i] = r[i] * (1.0 - mezcla) + wr * salida * mezcla;
                 }
             }
+            _ => self.procesar_extra(l, r, e, pasos_s),
         }
         // protección: nada de valores inválidos que rompan el audio
         for i in 0..n {
@@ -552,7 +611,20 @@ impl Proceso {
 
     /// ¿El efecto deja cola (sigue sonando sin entrada)?
     pub fn tiene_cola(tipo: TipoEfecto) -> bool {
-        matches!(tipo, TipoEfecto::TapeDelay | TipoEfecto::TranceDelay | TipoEfecto::Chorus | TipoEfecto::Flanger | TipoEfecto::Phaser | TipoEfecto::TapeStop)
+        matches!(
+            tipo,
+            TipoEfecto::TapeDelay
+                | TipoEfecto::TranceDelay
+                | TipoEfecto::Chorus
+                | TipoEfecto::Flanger
+                | TipoEfecto::Phaser
+                | TipoEfecto::TapeStop
+                | TipoEfecto::Shimmer
+                | TipoEfecto::Resorte
+                | TipoEfecto::Sala
+                | TipoEfecto::Eco
+                | TipoEfecto::Doblador
+        )
     }
 }
 

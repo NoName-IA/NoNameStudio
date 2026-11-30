@@ -705,8 +705,13 @@ impl StudioApp {
         let mid = r.center().y + 5.0;
         let h = (r.height() - 16.0) / 2.0;
         let n = self.rec_peaks.len();
-        let mut x = r.left();
-        while x < r.right() {
+        // solo lo que se ve (en grabaciones largas el clip es mucho más ancho que la pantalla)
+        let vis = painter.clip_rect().intersect(r);
+        if vis.width() <= 0.0 {
+            return;
+        }
+        let mut x = r.left() + ((vis.left() - r.left()).max(0.0)).floor();
+        while x < vis.right() {
             let s0 = desde + (x - r.left()) / px_por_s;
             let s1 = desde + (x + 1.0 - r.left()) / px_por_s;
             if s0 >= hasta {

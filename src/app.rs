@@ -44,6 +44,14 @@ mod seleccion;
 use pistas::PlSel;
 #[path = "retune_view.rs"]
 mod retune_view;
+#[path = "herramientas_ui.rs"]
+mod herramientas_ui;
+#[path = "pistas_extra.rs"]
+mod pistas_extra;
+#[path = "utilidades_ui.rs"]
+mod utilidades_ui;
+use utilidades_ui::{Afinador, AutoVivo, Latencia};
+use herramientas_ui::Salida;
 use retune_view::Retune;
 use plugin_ui::*;
 use std::path::Path;
@@ -51,6 +59,8 @@ use std::path::Path;
 pub struct Platform {
     pub data_dir: PathBuf,
     pub export_dir: PathBuf,
+    /// carpeta de las canciones exportadas si es otra (Android: Música/NoName Studio)
+    pub audio_dir: Option<PathBuf>,
     pub mobile: bool,
 }
 
@@ -89,9 +99,9 @@ const CHORDS: [(&str, &[i32]); 10] = [
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const LOW: u8 = 24;
 const HIGH: u8 = 96;
-const RH: f32 = 13.0;
+const RH: f32 = 16.0;
 const CW: f32 = 22.0;
-const KW: f32 = 56.0;
+const KW: f32 = 84.0;
 const BW: f32 = 46.0;
 const TH: f32 = 74.0;
 
@@ -138,12 +148,14 @@ pub struct StudioApp {
     add_inst: Inst,
     open_set: HashSet<u32>,
     roll_drag: Option<RollDrag>,
+    roll_velocity_drag: Option<(u32, u32, usize, f32, f32)>,
     /// Piano Roll: notas seleccionadas, modo (0 dibujar, 1 seleccionar), zoom, imán, portapapeles,
     /// menú de una nota (índice, dónde, canal, cuadros abierto), pantalla completa y vista anterior
     roll_sel: HashSet<usize>,
     roll_modo: u8,
     roll_zx: f32,
     roll_zy: f32,
+    roll_zoom_manual: bool,
     roll_iman: u32,
     roll_copia: Vec<Note>,
     roll_menu: Option<(usize, Pos2, u32, u32)>,
@@ -211,6 +223,8 @@ pub struct StudioApp {
     midi_rec: bool,
     midi_held: std::collections::HashMap<u8, (u32, f64, f32)>,
     rec_track: Option<TrackRec>,
+    /// pistas extra de la grabación multipista
+    rec_extra: Vec<TrackRec>,
     settings: Settings,
     last_version: Instant,
     version_dirty: bool,
@@ -261,6 +275,11 @@ pub struct StudioApp {
     pl_bw: f32,
     /// desplazamiento horizontal que pide el seguimiento de la canción para el próximo cuadro
     pl_seguir: Option<f32>,
+    /// posición del motor para dibujar: (último aviso, cuándo llegó, último valor mostrado)
+    pos_reloj: std::cell::Cell<(f64, Instant, f64)>,
+    /// cabezal animado al volver (playlist y piano roll): desde dónde, cuándo empezó, último mostrado
+    pub(super) cab_anim: [Option<(f32, f64)>; 2],
+    pub(super) cab_ult: [f32; 2],
     /// paneo de la playlist (arrastrar el fondo): desplazamiento pedido, si se está arrastrando,
     /// velocidad para la inercia y cuándo la moviste a mano (el seguimiento espera un poco)
     pl_mover: Option<Vec2>,
@@ -294,6 +313,8 @@ pub struct StudioApp {
     pl_renombrar: Option<(u32, String, bool)>,
     pl_toque: Option<Toque>,
     pl_barra: Option<Barra>,
+    /// menú de opciones de una pista (pista, dónde, cuadros abierto)
+    pl_menu_pista: Option<(u32, Pos2, u32)>,
     pl_doble: (f64, Option<(Kind, u32)>),
     /// Ajustes > Teclas: acción esperando su tecla nueva
     tecla_captura: Option<&'static str>,
@@ -318,12 +339,28 @@ pub struct StudioApp {
     elegir_audio: Option<Option<PathBuf>>,
     /// el audio elegido en el selector del teléfono va al Channel Rack (pad nuevo) y no a la playlist
     elegir_al_rack: bool,
+    /// el selector del teléfono elige una carpeta para usarla como kit de los Pads
+    elegir_kit_dir: bool,
+    /// última canción exportada (aviso con «Compartir» / «Abrir carpeta»)
+    exportado: Option<(PathBuf, Instant)>,
     elegir_cache: Option<(PathBuf, Vec<(String, PathBuf, bool)>)>,
     /// panel lateral de letras y notas
     letras_panel: bool,
     /// editor Retune abierto (y clip que se está analizando)
     retune: Option<Retune>,
     retune_cargando: Option<u32>,
+    /// sonidos parecidos a un clip: (clip, resultados, buscando)
+    similares: Option<(u32, Vec<(PathBuf, f32)>, bool)>,
+    /// menú «+ Añadir pista» abierto: (posición, cuadros que lleva abierto)
+    menu_pista_nueva: Option<(Pos2, u32)>,
+    /// herramientas: afinador, prueba de latencia, aprender MIDI, automatización en vivo, AutoMix
+    afinador: Option<Afinador>,
+    latencia: Option<Latencia>,
+    midi_aprender: Option<AutoTarget>,
+    auto_vivo: AutoVivo,
+    automix_trabajando: bool,
+    /// canales cuyo patrón ya se vació en esta grabación MIDI (modo reemplazar)
+    midi_reemplazo: HashSet<(u32, u32)>,
     /// archivo del proyecto (None = todavía sin guardar)
     proj_path: Option<PathBuf>,
     /// hay cambios sin guardar
@@ -384,6 +421,7 @@ impl StudioApp {
             Err(e) => (None, Some(e)),
         };
         let trash_rx = audio.as_mut().and_then(|a| a.trash.take());
+        studio_ui::ES_MOVIL.store(plat.mobile, Ordering::Relaxed);
         let export_dir_inicial = plat.export_dir.clone();
         let mut plat = plat;
         if !settings.export_dir.is_empty() && std::path::Path::new(&settings.export_dir).is_dir() {
@@ -421,10 +459,12 @@ impl StudioApp {
             add_inst: Inst::Kick,
             open_set: HashSet::new(),
             roll_drag: None,
+            roll_velocity_drag: None,
             roll_sel: HashSet::new(),
             roll_modo: 0,
             roll_zx: 1.0,
-            roll_zy: 1.0,
+            roll_zy: if plat.mobile { 2.0 } else { 1.0 },
+            roll_zoom_manual: false,
             roll_iman: 1,
             roll_copia: vec![],
             roll_menu: None,
@@ -488,6 +528,7 @@ impl StudioApp {
             midi_rec: false,
             midi_held: Default::default(),
             rec_track: None,
+            rec_extra: Vec::new(),
             settings,
             last_version: Instant::now(),
             version_dirty: false,
@@ -524,6 +565,9 @@ impl StudioApp {
             trazo: std::collections::VecDeque::with_capacity(400),
             pl_bw: 72.0,
             pl_seguir: None,
+            pos_reloj: std::cell::Cell::new((0.0, Instant::now(), 0.0)),
+            cab_anim: [None; 2],
+            cab_ult: [0.0; 2],
             pl_mover: None,
             pl_paneo: false,
             pl_vel: Vec2::ZERO,
@@ -543,6 +587,7 @@ impl StudioApp {
             pl_sel_vis: 1.0,
             pl_renombrar: None,
             pl_toque: None,
+            pl_menu_pista: None,
             pl_barra: None,
             pl_doble: (-10.0, None),
             mano: None,
@@ -557,10 +602,20 @@ impl StudioApp {
             entradas_t: None,
             elegir_audio: None,
             elegir_al_rack: false,
+            elegir_kit_dir: false,
+            exportado: None,
             elegir_cache: None,
             letras_panel: false,
             retune: None,
             retune_cargando: None,
+            similares: None,
+            menu_pista_nueva: None,
+            afinador: None,
+            latencia: None,
+            midi_aprender: None,
+            auto_vivo: AutoVivo::default(),
+            automix_trabajando: false,
+            midi_reemplazo: HashSet::new(),
             proj_path: None,
             cambios: false,
             pendiente: None,
@@ -860,11 +915,62 @@ impl StudioApp {
         }
     }
     /// Paso local del patrón seleccionado bajo el cabezal (o None).
+    /// Posición de la canción (pasos) para dibujar. El motor la avisa una vez por bloque de audio
+    /// (hasta ~45 ms en el teléfono): entre aviso y aviso se avanza con el reloj, así el cabezal y
+    /// lo que se graba corren suaves en vez de a saltitos.
+    pub(super) fn pos_suave(&self) -> f64 {
+        let real = self.status.pos();
+        if !self.playing() {
+            self.pos_reloj.set((real, Instant::now(), real));
+            return real;
+        }
+        let ahora = Instant::now();
+        let (v, t, antes) = self.pos_reloj.get();
+        let pasos_s = 1.0 / self.p.step_secs().max(1e-6);
+        let (v, t) = if real != v { (real, ahora) } else { (v, t) };
+        // nunca más de 0,1 s por delante del último aviso (por si el audio se trabó)
+        let est = real + (ahora - t).as_secs_f64().min(0.1) * pasos_s;
+        // sin ir para atrás por el temblor entre avisos, salvo un salto de verdad (bucle, inicio)
+        let mostrado = if est < antes && antes - est < 1.0 { antes } else { est };
+        self.pos_reloj.set((v, t, mostrado));
+        mostrado
+    }
+
+    /// Cabezal que vuelve animado: cuando salta (parar, ir al inicio, la vuelta de un bucle) no
+    /// aparece de golpe en su lugar nuevo, se desliza hasta ahí con una curva suave. `cual`: 0 la
+    /// playlist, 1 el piano roll. `a_mano`: lo está arrastrando el usuario (va pegado al dedo).
+    pub(super) fn cabezal_suave(&mut self, ctx: &egui::Context, cual: usize, objetivo: f32, a_mano: bool) -> f32 {
+        let ahora = ctx.input(|i| i.time);
+        let ult = self.cab_ult[cual];
+        if a_mano {
+            self.cab_anim[cual] = None;
+        } else if (objetivo - ult).abs() > 2.0 && self.cab_anim[cual].is_none() {
+            self.cab_anim[cual] = Some((ult, ahora));
+        }
+        let mostrado = match self.cab_anim[cual] {
+            Some((desde, t0)) => {
+                // más lejos, un poco más de tiempo (entre 0,22 y 0,5 s)
+                let dur = (0.22 + (objetivo - desde).abs() as f64 / 400.0).min(0.5);
+                let k = ((ahora - t0) / dur).clamp(0.0, 1.0) as f32;
+                let e = 1.0 - (1.0 - k).powi(3);
+                if k >= 1.0 {
+                    self.cab_anim[cual] = None;
+                } else {
+                    ctx.request_repaint();
+                }
+                desde + (objetivo - desde) * e
+            }
+            None => objetivo,
+        };
+        self.cab_ult[cual] = mostrado;
+        mostrado
+    }
+
     fn local_step(&self) -> Option<f64> {
         if !self.playing() {
             return None;
         }
-        let pos = self.status.pos();
+        let pos = self.pos_suave();
         let p = self.cur_pat();
         let len = p.len_steps() as f64;
         if !self.song_mode {
@@ -1021,7 +1127,8 @@ impl StudioApp {
         let mut bank = self.bank();
         crate::media::ensure(&self.p, &self.plat.data_dir, &mut bank.files);
         let mut setup = self.export_setup();
-        let (p, dir, pr, ca) = (self.p.clone(), self.plat.export_dir.clone(), progress.clone(), cancel.clone());
+        let dir = self.plat.audio_dir.clone().unwrap_or_else(|| self.plat.export_dir.clone());
+        let (p, dir, pr, ca) = (self.p.clone(), dir, progress.clone(), cancel.clone());
         let opts = export::Opts { sr: self.settings.sr_export, kbps: self.settings.mp3_kbps, bits: self.settings.wav_bits, norm: self.settings.normalizar };
         std::thread::spawn(move || {
             let _ = tx.send(export::export_full(&p, &bank, &dir, fmt, &opts, &pr, &ca, &mut setup));
@@ -1034,8 +1141,29 @@ impl StudioApp {
         match j.rx.try_recv() {
             Ok(r) => {
                 let secs = j.started.elapsed().as_secs_f32();
+                let fmt = j.fmt;
+                if let Ok(d) = &r {
+                    if fmt != Format::Stems {
+                        self.exportado = Some((d.path.clone(), Instant::now()));
+                    }
+                    // Android: que aparezca ya en la música del teléfono
+                    #[cfg(target_os = "android")]
+                    {
+                        if fmt == Format::Stems {
+                            if let Ok(it) = std::fs::read_dir(&d.path) {
+                                for e in it.flatten() {
+                                    audio::avisar_archivo_nuevo(&e.path());
+                                }
+                            }
+                        } else {
+                            audio::avisar_archivo_nuevo(&d.path);
+                        }
+                    }
+                }
+                let movil = self.plat.mobile;
                 self.msg = match r {
-                    Ok(d) if j.fmt == Format::Stems => format!("Stems exportados: {} archivos en {} · {:.1} s", d.files, d.path.display(), secs),
+                    Ok(d) if fmt == Format::Stems => format!("Stems exportados: {} archivos en {} · {:.1} s", d.files, d.path.display(), secs),
+                    Ok(d) if movil => format!("Canción guardada en Música/NoName Studio: {} · {:.1} LUFS", d.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), d.lufs),
                     Ok(d) => format!("Exportado: {} · {:.1} s · {:.1} LUFS · pico {:.1} dBFS · {:.1} s", d.path.display(), d.secs, d.lufs, d.peak_db, secs),
                     Err(e) => format!("Error al exportar: {e}"),
                 };
@@ -1130,7 +1258,7 @@ impl StudioApp {
             if self.playing() {
                 self.play(0);
             }
-            self.pl_seguir = Some(0.0);
+            // la vista no salta: acompaña al cabezal mientras vuelve animado al inicio
         }
         if t(self, "guardar") {
             self.save_project();
@@ -1528,11 +1656,70 @@ impl StudioApp {
                 self.msg = "Beat de ejemplo cargado (Deshacer para volver).".into();
             }
             self.file_menu_extra(ui);
+            if compact {
+                ui.menu_button("Herramientas", |ui| self.menu_herramientas(ui));
+            }
             ui.separator();
             ui.label(RichText::new(format!("Exporta en: {}", self.plat.export_dir.display())).small().color(DIM));
         }));
+        if !compact {
+            ui.menu_button("Herramientas", |ui| desplazable(ui, |ui| self.menu_herramientas(ui)));
+        }
         if icon_button(ui, Ic::Undo, Vec2::new(36.0, 28.0), false, None).on_hover_text("Deshacer (Ctrl+Z)").clicked() {
             self.undo();
+        }
+    }
+
+    /// Aviso al terminar de exportar: el nombre de la canción y «Compartir» (teléfono) o
+    /// «Abrir carpeta» (PC). Se va solo a los 15 s.
+    fn aviso_exportado(&mut self, ctx: &egui::Context) {
+        let Some((ruta, cuando)) = self.exportado.clone() else { return };
+        if cuando.elapsed().as_secs_f32() > 15.0 {
+            self.exportado = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let pantalla = ctx.content_rect();
+        let movil = self.plat.mobile;
+        let alto = if movil { 40.0 } else { 28.0 };
+        let mut cerrar = false;
+        egui::Area::new(egui::Id::new("aviso_exportado"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(Pos2::new(pantalla.center().x, pantalla.bottom() - if movil { 70.0 } else { 60.0 }))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_gray(24))
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .corner_radius(14)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .shadow(egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(160) })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let nombre = ruta.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Canción exportada").strong().color(ACCENT2));
+                                ui.label(RichText::new(nombre).small());
+                            });
+                            ui.add_space(10.0);
+                            #[cfg(target_os = "android")]
+                            if ui.add(egui::Button::new(RichText::new("Compartir").strong().color(Color32::from_gray(15))).fill(ACCENT).min_size(Vec2::new(110.0, alto))).clicked() {
+                                audio::compartir_archivo(&ruta);
+                                cerrar = true;
+                            }
+                            #[cfg(windows)]
+                            if ui.add(egui::Button::new("Abrir carpeta").min_size(Vec2::new(110.0, alto))).clicked() {
+                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", ruta.display())).spawn();
+                                cerrar = true;
+                            }
+                            if ui.add(egui::Button::new(RichText::new("Cerrar").small()).frame(false).min_size(Vec2::new(alto, alto))).clicked() {
+                                cerrar = true;
+                            }
+                        });
+                    });
+            });
+        if cerrar {
+            self.exportado = None;
         }
     }
 
@@ -1569,9 +1756,11 @@ impl StudioApp {
             ui.close();
             self.open_win(Win::Master);
         }
-        let carpeta = self.plat.export_dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let dir_canciones = self.plat.audio_dir.clone().unwrap_or_else(|| self.plat.export_dir.clone());
+        let carpeta = dir_canciones.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let carpeta = if carpeta.eq_ignore_ascii_case("Desktop") { "tu Escritorio".to_string() } else if carpeta.eq_ignore_ascii_case("Music") { "tu carpeta Música".to_string() } else { format!("la carpeta «{carpeta}»") };
-        ui.label(RichText::new(format!("Se guarda en {carpeta}.")).small().color(DIM)).on_hover_text(self.plat.export_dir.display().to_string());
+        let carpeta = if self.plat.mobile && dir_canciones.ends_with("Music/NoName Studio") { "Música › NoName Studio (en el teléfono)".to_string() } else { carpeta };
+        ui.label(RichText::new(format!("Se guarda en {carpeta}.")).small().color(DIM)).on_hover_text(dir_canciones.display().to_string());
     }
 
     // ---------- lista de patrones ----------
@@ -2150,10 +2339,61 @@ impl StudioApp {
         ui.add_space(3.0);
     }
 
+    /// Teclado del Piano Roll (PC y teléfono): teclas blancas que ocupan su lugar real (con medio renglón
+    /// de las negras vecinas), negras al 62 % del ancho, nombre en cada Do, la tecla bajo el
+    /// cursor iluminada y la marca de la escala en el borde.
+    fn roll_piano(&self, painter: &egui::Painter, rect: Rect, kx: f32, row_y: impl Fn(u8) -> f32, rh: f32) {
+        let key = self.p.key;
+        let encima = painter.ctx().input(|i| i.pointer.hover_pos()).filter(|p| p.x >= kx && p.x < kx + KW && rect.contains(*p));
+        let bajo_cursor = |top: f32, bot: f32| encima.is_some_and(|p| p.y >= top && p.y < bot);
+        painter.rect_filled(Rect::from_min_size(Pos2::new(kx, rect.top()), Vec2::new(KW, rect.height())), 0, Color32::from_gray(20));
+        // blancas
+        for m in LOW..=HIGH {
+            if is_black(m) {
+                continue;
+            }
+            let y = row_y(m);
+            let top = if m < HIGH && is_black(m + 1) { y - rh / 2.0 } else { y };
+            let bot = if m > LOW && is_black(m - 1) { y + rh * 1.5 } else { y + rh };
+            let r = Rect::from_min_max(Pos2::new(kx, top), Pos2::new(kx + KW - 1.0, bot));
+            let base = if bajo_cursor(top, bot) { Color32::from_rgb(255, 236, 200) } else { Color32::from_gray(236) };
+            painter.rect_filled(r.shrink2(Vec2::new(0.0, 0.5)), 2, base);
+            // sombra suave a la derecha, como el borde de la tecla
+            painter.rect_filled(Rect::from_min_max(Pos2::new(r.right() - 6.0, r.top()), r.right_bottom()), 0, Color32::from_black_alpha(18));
+            painter.hline(kx..=kx + KW - 1.0, bot - 0.5, Stroke::new(1.0, Color32::from_gray(150)));
+            // nombres: en cada Do; con filas grandes (teléfono), en todas las blancas
+            if m % 12 == 0 || rh >= 22.0 {
+                let nombre = if m % 12 == 0 { nname(m) } else { nname(m).trim_end_matches(|c: char| c.is_ascii_digit() || c == '-').to_string() };
+                let col = if m % 12 == key % 12 { Color32::from_rgb(170, 110, 20) } else { Color32::from_gray(70) };
+                painter.text(Pos2::new(kx + KW - 10.0, y + rh / 2.0), Align2::RIGHT_CENTER, nombre, FontId::proportional((rh * 0.5).clamp(9.0, 15.0)), col);
+            }
+        }
+        // negras
+        let ancho_negra = (KW * 0.62).round();
+        for m in LOW..=HIGH {
+            if !is_black(m) {
+                continue;
+            }
+            let y = row_y(m);
+            let r = Rect::from_min_size(Pos2::new(kx, y + 1.0), Vec2::new(ancho_negra, rh - 2.0));
+            let base = if bajo_cursor(r.top(), r.bottom()) { Color32::from_gray(70) } else { Color32::from_gray(26) };
+            painter.rect_filled(r, egui::CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 }, base);
+            // brillo arriba para que se vea en relieve
+            painter.hline(r.left()..=r.right() - 3.0, r.top() + 1.5, Stroke::new(1.0, Color32::from_gray(60)));
+        }
+        // escala: marca en el borde (la tónica más fuerte)
+        for m in LOW..=HIGH {
+            if self.p.in_scale(m as i32) {
+                let y = row_y(m);
+                let col = if m % 12 == key % 12 { ACCENT } else { ACCENT.gamma_multiply(0.45) };
+                painter.rect_filled(Rect::from_min_size(Pos2::new(kx + KW - 4.0, y + 1.0), Vec2::new(4.0, rh - 2.0)), 1, col);
+            }
+        }
+        painter.vline(kx + KW - 0.5, rect.y_range(), Stroke::new(1.0, Color32::from_gray(10)));
+    }
+
     // ---------- piano roll ----------
     fn roll(&mut self, ui: &mut Ui) {
-        let (cw, rh) = (self.cw(), self.rh());
-        let melodic = self.melodic();
         let rc = self.roll_ch();
         if self.roll_es_completo() && !self.roll_cel() {
             self.roll_cabecera(ui);
@@ -2190,14 +2430,34 @@ impl StudioApp {
             self.roll_panel = abierto && self.roll_panel;
         }
         self.roll_barra_seleccion(ui, ch);
-        if !cel || self.roll_fuerza_cel {
-            egui::Panel::bottom("vel").exact_size(74.0).frame(Frame::new().fill(BG)).show(ui, |ui| self.velocity_lane(ui, ch));
-        }
+        let velocity = if !cel || self.roll_fuerza_cel {
+            Some(egui::Panel::bottom("vel").exact_size(74.0).frame(Frame::new().fill(BG)).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()))
+            }).inner)
+        } else {
+            None
+        };
+        let rh = self.rh();
+        let mut zoom = 1.0;
         let area_rejilla = egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| {
             self.tut_mark("roll", ui.max_rect());
             let pat = self.cur_pat().clone();
             let steps = pat.len_steps();
             let rows = (HIGH - LOW + 1) as f32;
+            // Las barras flotantes no cambian el ancho al aparecer o desaparecer.
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+            let min_zx = ((ui.available_width() - KW).floor().max(1.0) / (steps.max(1) as f32 * CW)).clamp(0.4, 3.0);
+            let zx = if !self.plat.mobile && !self.roll_zoom_manual {
+                min_zx
+            } else {
+                self.roll_zx.max(min_zx)
+            };
+            if zx != self.roll_zx {
+                self.roll_zx = zx;
+                ui.ctx().request_repaint();
+            }
+            let cw = self.cw();
             let mut sa = egui::ScrollArea::both().id_salt(("roll", pat.id)).auto_shrink([false, false]);
             if let Some(x) = self.roll_seguir.take() {
                 sa = sa.horizontal_scroll_offset(x.max(0.0));
@@ -2212,11 +2472,10 @@ impl StudioApp {
                 sa = sa.vertical_scroll_offset(((HIGH as f32 - mid) * rh - ui.available_height() / 2.0).max(0.0));
                 self.roll_center = false;
             }
-            let out = sa.show_viewport(ui, |ui, vp| {
-                if cel {
-                    // espacio para la regla de compases
-                    ui.add_space(24.0);
-                }
+            sa.show_viewport(ui, |ui, vp| {
+                self.roll_x = vp.min.x;
+                // espacio para la regla de compases (teléfono y PC)
+                ui.add_space(24.0);
                 let size = Vec2::new(KW + steps as f32 * cw, rows * rh);
                 // teléfono: arrastrar en el vacío desliza la vista; arrastrar una nota la mueve o la alarga
                 let sentido = if self.plat.mobile {
@@ -2230,7 +2489,7 @@ impl StudioApp {
                             })
                         })
                     });
-                    if sobre_nota || self.roll_modo == 1 { Sense::click_and_drag() } else { Sense::click() }
+                    if sobre_nota || self.roll_drag.is_some() || self.roll_modo == 1 { Sense::click_and_drag() } else { Sense::click() }
                 } else {
                     Sense::click_and_drag()
                 };
@@ -2254,7 +2513,16 @@ impl StudioApp {
                 }
                 for s in 0..=steps {
                     let x = gx + s as f32 * cw;
-                    let (w, c) = if s % 16 == 0 { (2.0, Color32::from_gray(12)) } else if s % 4 == 0 { (1.0, Color32::from_gray(22)) } else { (1.0, Color32::from_gray(29)) };
+                    let iman = self.roll_iman.max(1);
+                    let (w, c) = if s % 16 == 0 {
+                        (2.0, Color32::from_gray(12))
+                    } else if s % iman == 0 {
+                        (1.5, Color32::from_gray(20))
+                    } else if s % 4 == 0 {
+                        (1.0, Color32::from_gray(22))
+                    } else {
+                        (1.0, Color32::from_gray(29))
+                    };
                     painter.vline(x, rect.top()..=rect.bottom(), Stroke::new(w, c));
                 }
                 // notas fantasma de otros canales
@@ -2266,12 +2534,12 @@ impl StudioApp {
                         painter.rect_filled(Rect::from_min_size(Pos2::new(gx + n.s as f32 * cw + 1.0, row_y(n.m) + 1.0), Vec2::new(n.l as f32 * cw - 2.0, rh - 2.0)), 2, Color32::from_white_alpha(16));
                     }
                 }
-                let ns = pat.notes.get(&ch).cloned().unwrap_or_default();
-                for n in ns.iter().filter(|n| n.m >= LOW && n.m <= HIGH) {
+                let ns = pat.notes.get(&ch).map(Vec::as_slice).unwrap_or_default();
+                for (i, n) in ns.iter().enumerate().filter(|(_, n)| n.m >= LOW && n.m <= HIGH) {
                     let r = Rect::from_min_size(Pos2::new(gx + n.s as f32 * cw + 1.0, row_y(n.m) + 1.0), Vec2::new(n.l as f32 * cw - 2.0, rh - 2.0));
                     let a = (0.45 + 0.55 * n.v).clamp(0.0, 1.0);
                     painter.rect_filled(r, 2, c32(pat.color).gamma_multiply(a));
-                    if ns.iter().position(|x| std::ptr::eq(x, n)).is_some_and(|i| self.roll_sel.contains(&i)) {
+                    if self.roll_sel.contains(&i) {
                         painter.rect_stroke(r, 2, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
                     }
                     painter.rect_filled(Rect::from_min_max(Pos2::new(r.right() - 4.0, r.top() + 1.0), Pos2::new(r.right() - 1.0, r.bottom() - 1.0)), 1, Color32::from_black_alpha(130));
@@ -2279,15 +2547,23 @@ impl StudioApp {
                         painter.text(r.left_center() + Vec2::new(3.0, 0.0), Align2::LEFT_CENTER, nname(n.m), FontId::proportional(9.0), Color32::from_gray(13));
                     }
                 }
-                if let Some(ls) = self.local_step() {
-                    let x = gx + ls as f32 * cw;
-                    painter.vline(x, rect.top()..=rect.bottom(), Stroke::new(2.0, ACCENT2));
-                    if self.playing() && self.roll_drag.is_none() && self.roll_marco.is_none() {
+                // cabezal: siempre a la vista; al parar o al dar la vuelta vuelve animado al inicio
+                let sonando_aqui = self.local_step();
+                let ls = self.cabezal_suave(ui.ctx(), 1, sonando_aqui.map(|v| v as f32).unwrap_or(0.0), false);
+                {
+                    let x = gx + ls * cw;
+                    let col = if sonando_aqui.is_some() || self.cab_anim[1].is_some() { ACCENT2 } else { ACCENT2.gamma_multiply(0.45) };
+                    painter.vline(x, rect.top()..=rect.bottom(), Stroke::new(2.0, col));
+                    if sonando_aqui.is_some() && self.roll_drag.is_none() && self.roll_velocity_drag.is_none() && self.roll_marco.is_none() {
                         let izq = rect.left() + vp.min.x + KW;
                         let ancho = (vp.width() - KW).max(50.0);
                         if x < izq || x > izq + ancho * 0.85 {
-                            self.roll_seguir = Some(x - rect.left() - KW - ancho * 0.1);
-                            ui.ctx().request_repaint();
+                            let max_scroll = (rect.width() - vp.width()).max(0.0);
+                            let destino = (x - gx - ancho * 0.1).clamp(0.0, max_scroll);
+                            if (destino - vp.min.x).abs() > 0.5 {
+                                self.roll_seguir = Some(destino);
+                                ui.ctx().request_repaint();
+                            }
                         }
                     }
                 }
@@ -2299,36 +2575,26 @@ impl StudioApp {
                 }
                 // teclado fijo a la izquierda
                 let kx = rect.left() + vp.min.x;
-                for m in LOW..=HIGH {
-                    let y = row_y(m);
-                    let r = Rect::from_min_size(Pos2::new(kx, y), Vec2::new(KW, rh));
-                    painter.rect_filled(r, 0, if is_black(m) { Color32::from_gray(22) } else { Color32::from_rgb(232, 232, 232) });
-                    painter.hline(kx..=kx + KW, y + rh - 0.5, Stroke::new(1.0, Color32::from_black_alpha(80)));
-                    if self.p.in_scale(m as i32) {
-                        painter.rect_filled(Rect::from_min_size(Pos2::new(kx + KW - 5.0, y), Vec2::new(5.0, rh)), 0, if m % 12 == key % 12 { ACCENT } else { ACCENT.gamma_multiply(0.4) });
-                    }
-                    // nombres en el teclado: todas las blancas si hay lugar; si no, solo Do y la tónica
-                    if m % 12 == 0 || m % 12 == key % 12 || (rh >= 12.0 && !is_black(m)) {
-                        let nombre = if m % 12 == 0 || is_black(m) { nname(m) } else { nname(m).trim_end_matches(|c: char| c.is_ascii_digit() || c == '-').to_string() };
-                        painter.text(Pos2::new(kx + 4.0, y + rh / 2.0), Align2::LEFT_CENTER, nombre, FontId::proportional((rh * 0.72).clamp(8.0, 12.0)), if is_black(m) { Color32::LIGHT_GRAY } else { Color32::from_gray(29) });
-                    }
-                }
-                if cel {
-                    self.roll_regla(&ui.painter().clone(), rect, vp, gx, cw, steps);
-                }
+                // un piano de verdad (teclas blancas enteras y negras más cortas encima)
+                self.roll_piano(&painter, rect, kx, row_y, rh);
+                self.roll_regla(&ui.painter().clone(), rect, vp, gx, cw, steps);
                 self.roll_input(ui, &resp, rect, kx, ch, steps);
                 // zoom con Ctrl + rueda (PC) o pellizco (teléfono)
                 if resp.hovered() || ui.input(|i| i.multi_touch()).is_some() {
-                    let z = ui.input(|i| i.zoom_delta());
-                    if (z - 1.0).abs() > 1e-3 {
-                        self.roll_zx = (self.roll_zx * z).clamp(0.4, 3.0);
-                    }
+                    zoom = ui.input(|i| i.zoom_delta());
                 }
             });
-            self.roll_x = out.state.offset().x;
         })
         .response
         .rect;
+        if let Some(mut ui) = velocity {
+            self.velocity_lane(&mut ui, ch);
+        }
+        if (zoom - 1.0).abs() > 1e-3 {
+            self.roll_zx = (self.roll_zx * zoom).clamp(0.4, 3.0);
+            self.roll_zoom_manual = true;
+            ui.ctx().request_repaint();
+        }
         if cel {
             // pestaña en el borde derecho para abrir/cerrar las herramientas
             let ctx = ui.ctx().clone();
@@ -2345,7 +2611,10 @@ impl StudioApp {
         Frame::new().fill(PANEL2).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let chn = rc.and_then(|id| self.p.channel(id)).map(|c| c.name.clone()).unwrap_or_default();
-                ui.label(RichText::new(format!("Piano Roll — {} · {}", self.cur_pat().name, chn)).strong());
+                let titulo = ui.label(RichText::new(format!("Piano Roll — {} · {}", self.cur_pat().name, chn)).strong());
+                if !self.plat.mobile {
+                    titulo.on_hover_text("Clic derecho: opciones de nota. Ctrl + clic izquierdo: escuchar. Arrastrar arriba o abajo con el botón derecho: intensidad.");
+                }
                 if filas {
                     ui.end_row();
                 }
@@ -2423,10 +2692,14 @@ impl StudioApp {
                 ui.label(RichText::new("ANCHO").small().color(DIM));
                 if ui.small_button("−").on_hover_text("Alejar de lado").clicked() {
                     self.roll_zx = (self.roll_zx / 1.25).max(0.4);
+                    self.roll_zoom_manual = true;
                 }
                 if ui.small_button("+").on_hover_text("Acercar de lado").clicked() {
                     self.roll_zx = (self.roll_zx * 1.25).min(3.0);
+                    self.roll_zoom_manual = true;
                 }
+                ui.add_sized([46.0, 0.0], egui::Label::new(format!("{:.0}%", self.roll_zx * 100.0)))
+                    .on_hover_text(format!("{:.1} puntos por paso", self.cw()));
                 if filas {
                     ui.end_row();
                 }
@@ -2437,6 +2710,8 @@ impl StudioApp {
                 if ui.small_button("+").on_hover_text("Filas más altas").clicked() {
                     self.roll_zy = (self.roll_zy * 1.2).min(2.5);
                 }
+                ui.add_sized([46.0, 0.0], egui::Label::new(format!("{:.0}%", self.roll_zy * 100.0)))
+                    .on_hover_text(format!("{:.1} puntos por nota", self.rh()));
 
                 if filas {
                     ui.end_row();
@@ -2466,6 +2741,22 @@ impl StudioApp {
         let pid = self.sel_pat;
         let hit = |ns: &[Note], fx: f32, m: u8| ns.iter().rposition(|n| n.m == m && fx >= n.s as f32 && fx < (n.s + n.l) as f32);
         let on_keys = |p: Pos2| p.x < kx + KW;
+        if !self.plat.mobile && ui.input(|i| i.modifiers.ctrl) && self.roll_drag.is_none() && self.roll_marco.is_none() {
+            if resp.clicked() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let (fx, m) = at(p);
+                    if on_keys(p) {
+                        self.preview(ch, m, self.note_vel);
+                    } else if let Some(n) = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).and_then(|ns| hit(ns, fx, m).map(|i| ns[i])) {
+                        self.preview(ch, n.m, n.v);
+                    }
+                }
+                return;
+            }
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                return;
+            }
+        }
         // teclado: escuchar
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
@@ -2478,7 +2769,7 @@ impl StudioApp {
         // menú de la nota: doble clic (PC) o mantener apretada (teléfono)
         let abrir_menu = resp.double_clicked() || (self.plat.mobile && resp.secondary_clicked());
         if abrir_menu {
-            if let Some(p) = resp.interact_pointer_pos() {
+            if let Some(p) = resp.interact_pointer_pos().filter(|p| !on_keys(*p)) {
                 let (fx, m) = at(p);
                 let ns = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).cloned().unwrap_or_default();
                 if let Some(i) = hit(&ns, fx, m) {
@@ -2487,22 +2778,45 @@ impl StudioApp {
                 }
             }
         }
-        if resp.secondary_clicked() && !self.plat.mobile {
-            if let Some(p) = resp.interact_pointer_pos() {
+        let secundario = egui::PointerButton::Secondary;
+        if !self.plat.mobile && resp.drag_started_by(secundario) {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()).filter(|p| !on_keys(*p)) {
                 let (fx, m) = at(p);
-                let ns = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).cloned().unwrap_or_default();
-                if let Some(i) = hit(&ns, fx, m) {
-                    self.snap();
-                    if let Some(v) = self.p.pattern_mut(pid).and_then(|pp| pp.notes.get_mut(&ch)) {
-                        v.remove(i);
+                if let Some(ns) = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)) {
+                    if let Some(i) = hit(ns, fx, m) {
+                        let v = ns[i].v;
+                        self.snap();
+                        self.roll_velocity_drag = Some((pid, ch, i, p.y, v));
                     }
-                    self.roll_sel.clear();
-                    self.send();
                 }
+            }
+        }
+        if let Some((pat, canal, i, y, inicial)) = self.roll_velocity_drag {
+            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                let v = ((inicial + (y - p.y) / 140.0).clamp(0.05, 1.0) * 100.0).round() / 100.0;
+                if let Some(n) = self.p.pattern_mut(pat).and_then(|pp| pp.notes.get_mut(&canal)).and_then(|ns| ns.get_mut(i)) {
+                    if n.v != v {
+                        n.v = v;
+                        self.msg = format!("Intensidad: {:.0}%", v * 100.0);
+                        self.send();
+                    }
+                }
+            }
+            if !ui.input(|i| i.pointer.button_down(secundario)) {
+                self.roll_velocity_drag = None;
             }
             return;
         }
-        if resp.secondary_clicked() {
+        let clic_derecho = !self.plat.mobile && (resp.secondary_clicked() || (
+            resp.contains_pointer() && ui.input(|i| i.pointer.button_clicked(secundario))
+        ));
+        if clic_derecho {
+            if let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| rect.contains(*p) && !on_keys(*p)) {
+                let (fx, m) = at(p);
+                if let Some(i) = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).and_then(|ns| hit(ns, fx, m)) {
+                    self.roll_menu = Some((i, p, ch, 0));
+                }
+            }
             return;
         }
         // modo seleccionar: recuadro, y tocar una nota la agrega o la quita
@@ -2522,8 +2836,8 @@ impl StudioApp {
                 }
                 return;
             }
-            if resp.drag_started() {
-                if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(p) = ui.input(|i| i.pointer.press_origin()).filter(|p| !on_keys(*p)) {
                     let (fx, m) = at(p);
                     match hit(&ns, fx, m) {
                         // arrastrar una nota seleccionada mueve toda la selección
@@ -2581,7 +2895,9 @@ impl StudioApp {
                     let orig = grupo.iter().map(|&k| (ns[k].s, ns[k].m)).collect();
                     this.roll_drag = Some(if near_end { RollDrag::Resize { idx: grupo } } else { RollDrag::Move { idx: grupo, orig, s0: fx.floor() as i32, m0: m as i32 } });
                 }
-                this.preview(ch, n.m, n.v);
+                if dragging || this.plat.mobile {
+                    this.preview(ch, n.m, n.v);
+                }
             } else {
                 // la nota nueva cae en el imán
                 let iman = this.roll_iman.max(1);
@@ -2612,7 +2928,7 @@ impl StudioApp {
                 self.send();
             }
         }
-        if resp.drag_started() {
+        if self.roll_modo != 1 && resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
                 if !on_keys(p) {
                     begin(self, p, true);
@@ -2630,7 +2946,7 @@ impl StudioApp {
                         let dm = m as i32 - m0;
                         for (k, &i) in idx.iter().enumerate() {
                             if let Some(n) = ns.get_mut(i) {
-                                n.s = (orig[k].0 as i32 + ds).clamp(0, (steps - n.l) as i32) as u32;
+                                n.s = (orig[k].0 as i32 + ds).clamp(0, steps.saturating_sub(n.l) as i32) as u32;
                                 n.m = (orig[k].1 as i32 + dm).clamp(LOW as i32, HIGH as i32) as u8;
                             }
                         }
@@ -2639,25 +2955,23 @@ impl StudioApp {
                         let iman = self.roll_iman.max(1) as f32;
                         for &i in idx {
                             if let Some(n) = ns.get_mut(i) {
-                                n.l = ((((fx - n.s as f32) / iman).round() * iman).max(1.0) as u32).min(steps - n.s);
+                                n.l = ((((fx - n.s as f32) / iman).round() * iman).max(1.0) as u32).min(steps.saturating_sub(n.s).max(1));
                             }
                         }
                     }
                 }
             }
-            if resp.drag_stopped() {
-                if let Some(RollDrag::Resize { idx }) = &self.roll_drag {
-                    if let Some(n) = idx.first().and_then(|&i| self.p.pattern(pid)?.notes.get(&ch)?.get(i)) {
-                        self.note_len = n.l;
-                    }
-                }
-                self.roll_drag = None;
-                self.send();
-            } else {
+            if !resp.drag_stopped() {
                 self.cmd(Cmd::Project(Box::new(self.p.clone())));
             }
-        } else if resp.drag_stopped() {
-            self.roll_drag = None;
+        }
+        if (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) && self.roll_drag.is_some() {
+            if let Some(RollDrag::Resize { idx }) = self.roll_drag.take() {
+                if let Some(n) = idx.first().and_then(|&i| self.p.pattern(pid)?.notes.get(&ch)?.get(i)) {
+                    self.note_len = n.l;
+                }
+            }
+            self.send();
         }
     }
 
@@ -3041,6 +3355,15 @@ impl eframe::App for StudioApp {
         self.poll_tune();
         self.autosave();
         self.files_poll();
+        self.instrumento_sync();
+        self.auto_vivo_paso();
+        // el micrófono del afinador y de la prueba de latencia se suelta al cerrar su ventana
+        if self.afinador.is_some() && !self.wins.contains(&Win::Afinador) {
+            self.afinador = None;
+        }
+        if self.latencia.is_some() && !self.wins.contains(&Win::Latencia) {
+            self.latencia = None;
+        }
         self.files_sync();
         self.midi_poll();
         self.poll_master();
@@ -3246,6 +3569,9 @@ impl eframe::App for StudioApp {
         self.roll_menu_nota(&ctx);
         self.playlist_menu(&ctx);
         self.barra_clip(&ctx);
+        self.menu_pista(&ctx);
+        self.menu_nueva_pista(&ctx);
+        self.aviso_exportado(&ctx);
         self.ventana_renombrar(&ctx);
         self.dialogo_guardar(&ctx);
         self.dialogo_rescate(&ctx);

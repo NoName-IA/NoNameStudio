@@ -72,6 +72,31 @@
   <img src="docs/capturas/mixer.png" alt="Mixer" width="440">
 </p>
 
+**Guitarra, bajo y efectos**
+- «+ Añadir pista» con tipos: voz, **guitarra**, **bajo**, instrumento virtual, caja de ritmos, sampler o pista vacía.
+- Guitarra y bajo se tocan en vivo a través de su amplificador (sin el nivelador de la voz) y se graban limpios.
+- Amplificador de guitarra y de bajo, gabinete (1×12, 2×12, 4×12, bajo 8×10), Overdrive, Fuzz, Distorsión, Octavador y Auto-wah.
+- Para la voz: De-esser y Doblador. Reverb shimmer y de resorte, y Auto-pan.
+- Efectos de **una perilla**: Grave, Brillo, Pegada, Cálido, Sala, Nivelador, Sucio y Eco.
+
+**Herramientas del clip de audio**
+- **Splitter**: separa una canción en 2 pistas (voz e instrumental), 4 (voz, batería, bajo y otros) o la batería en bombo, caja y platillos. No usa inteligencia artificial: es aproximado.
+- **Audio a MIDI**: una melodía de una nota a la vez (voz, silbido, bajo) pasa a notas en un patrón.
+- **Marcar tempo**: detecta los bpm del audio y lo ajusta al proyecto (o usa ese tempo en todo el proyecto).
+- **Limpiador de voz**, **Eliminación de ruido** y **Voice Changer** (grave, monstruo, aguda, ardilla, robot, radio, extraterrestre, gigante).
+- AudioStretch rápido (±1 semitono, ±10 % de velocidad), exportar el pasaje como WAV, guardarlo en «Mis sonidos» y buscar **sonidos similares** en tus carpetas.
+
+**Pistas y grabación**
+- **Grupos de pistas**: volumen, silencio y solo para todas las pistas del grupo.
+- **Congelar** un canal: su sonido queda como audio y deja de gastar procesador (se puede descongelar).
+- **Grabación multipista**: las pistas armadas graban a la vez, cada una desde su canal de la interfaz.
+
+**Herramientas**
+- Afinador (guitarra, bajo o cromático), prueba de latencia automática y **mapeos MIDI** para mover volúmenes, paneos y filtros con tu controlador.
+- Grabar la automatización moviendo perillas mientras suena la canción.
+- Overdub o reemplazo al grabar MIDI y cuantizar lo grabado.
+- **AutoMix**: equilibra volúmenes, paneos y cortes de graves según el papel de cada sonido (reglas de mezcla, sin inteligencia artificial).
+
 **Exportar**
 - MP3, WAV (16 o 24 bits) y stems (una pista por canal), con normalización opcional.
 
@@ -141,6 +166,8 @@ powershell -File tools\armar.ps1
 ```powershell
 cargo run --example features      # comprueba el motor: afinación, Retune, armonías, pistas, exportación…
 cargo run --example rendimiento   # mide cuánto procesador usa cada proyecto
+cargo run --example efectos_nuevos   # cada efecto con un tono y con ruido: nivel de salida y valores válidos
+cargo run --example analisis_prueba  # Splitter, tempo, audio a MIDI y Voice Changer con una mezcla sintética
 cargo run --example convertir -- proyecto.nns.json   # pasa un proyecto viejo al formato .nns
 ```
 

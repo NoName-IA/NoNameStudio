@@ -158,6 +158,18 @@ pub struct Channel {
     /// Instrumento externo (solo canales Plugin)
     #[serde(default)]
     pub instrument: Option<PluginSlot>,
+    /// entrada de instrumento (pistas de audio): 0 = voz u otro, 1 = guitarra, 2 = bajo.
+    /// Con guitarra o bajo te escuchas a través de los efectos del canal (amplificador) y la toma no se nivela.
+    #[serde(default)]
+    pub directo: u8,
+    /// pista armada para la grabación multipista y canal de la entrada que graba (0 = el de Ajustes)
+    #[serde(default)]
+    pub armado: bool,
+    #[serde(default)]
+    pub entrada: u8,
+    /// canal congelado: id del canal de audio con su sonido ya calculado (0 = no está congelado)
+    #[serde(default)]
+    pub congelado: u32,
 }
 
 impl Channel {
@@ -188,6 +200,10 @@ impl Channel {
             inserts: vec![],
             efectos: vec![],
             instrument: None,
+            directo: 0,
+            armado: false,
+            entrada: 0,
+            congelado: 0,
         }
     }
 }
@@ -271,11 +287,27 @@ pub struct PistaP {
     pub solo: bool,
     pub vol: f32,
     pub pan: f32,
+    /// grupo al que pertenece (0 = ninguno)
+    #[serde(default)]
+    pub grupo: u32,
 }
 impl Default for PistaP {
     fn default() -> Self {
-        PistaP { mute: false, solo: false, vol: 1.0, pan: 0.0 }
+        PistaP { mute: false, solo: false, vol: 1.0, pan: 0.0, grupo: 0 }
     }
+}
+
+/// Grupo de pistas: volumen, silencio y solo para todas sus pistas a la vez; se puede plegar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrupoP {
+    pub id: u32,
+    pub nombre: String,
+    pub vol: f32,
+    pub mute: bool,
+    pub solo: bool,
+    #[serde(default)]
+    pub plegado: bool,
+    pub color: [u8; 3],
 }
 
 /// Clip de audio en la playlist (pertenece a un canal «Pista de audio»).
@@ -551,6 +583,9 @@ pub struct Project {
     /// efectos NN del master
     #[serde(default)]
     pub master_efectos: Vec<crate::efectos::EfectoP>,
+    /// grupos de pistas
+    #[serde(default)]
+    pub grupos: Vec<GrupoP>,
 }
 
 pub const PALETTE: [[u8; 3]; 8] = [
@@ -572,8 +607,21 @@ impl Project {
     /// Ganancia y paneo con que suena la pista `t` en la canción (None = no suena por silencio o solo).
     pub fn pista_suena(&self, t: usize) -> Option<(f32, f32)> {
         let p = self.pista(t);
-        let solo = self.pistas.iter().any(|x| x.solo);
-        if p.mute || (solo && !p.solo) { None } else { Some((p.vol, p.pan)) }
+        let g = self.grupo(p.grupo);
+        let solo = self.pistas.iter().any(|x| x.solo) || self.grupos.iter().any(|x| x.solo);
+        let en_solo = p.solo || g.is_some_and(|g| g.solo);
+        let mute = p.mute || g.is_some_and(|g| g.mute);
+        if mute || (solo && !en_solo) { None } else { Some((p.vol * g.map(|g| g.vol).unwrap_or(1.0), p.pan)) }
+    }
+    pub fn grupo(&self, id: u32) -> Option<&GrupoP> {
+        if id == 0 { None } else { self.grupos.iter().find(|g| g.id == id) }
+    }
+    pub fn grupo_mut(&mut self, id: u32) -> Option<&mut GrupoP> {
+        self.grupos.iter_mut().find(|g| g.id == id)
+    }
+    /// Pistas que están en el grupo `id`.
+    pub fn pistas_del_grupo(&self, id: u32) -> Vec<usize> {
+        (0..self.tracks.len()).filter(|&t| self.pista(t).grupo == id).collect()
     }
     /// Ajustes de la pista `t` para cambiarlos.
     pub fn pista_mut(&mut self, t: usize) -> &mut PistaP {
@@ -694,6 +742,7 @@ impl Project {
             master_inserts: vec![],
             letras: String::new(),
             master_efectos: vec![],
+            grupos: vec![],
             pistas: vec![],
         }
     }
@@ -746,6 +795,7 @@ impl Project {
             master_inserts: vec![],
             letras: String::new(),
             master_efectos: vec![],
+            grupos: vec![],
             pistas: vec![],
         };
         let mk = |p: &mut Project, inst: Inst, vol: f32, pan: f32| {

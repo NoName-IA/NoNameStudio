@@ -28,6 +28,10 @@ pub(super) struct Pads {
     pub cuadro: u64,
     /// acordes sonando: pad → (canal, notas, desde cuándo)
     pub acordes: std::collections::HashMap<usize, (u32, Vec<u8>, f64)>,
+    /// modo quitar: tocar un pad lo borra (en vez de sonar)
+    pub quitar: bool,
+    /// nombre de la carpeta cargada como kit
+    pub kit_carpeta: Option<String>,
 }
 
 
@@ -40,7 +44,7 @@ pub(super) struct AntesKit {
 
 impl Default for Pads {
     fn default() -> Self {
-        Pads { modo: 0, repetir: 0.0, grabar: false, septima: false, ultimo: Default::default(), sonando: None, desde: 0.0, por_toque: false, kit: None, antes_kit: None, dedos: Default::default(), tactil: false, cuadro: 0, acordes: Default::default() }
+        Pads { modo: 0, repetir: 0.0, grabar: false, septima: false, ultimo: Default::default(), sonando: None, desde: 0.0, por_toque: false, kit: None, antes_kit: None, dedos: Default::default(), tactil: false, cuadro: 0, acordes: Default::default(), quitar: false, kit_carpeta: None }
     }
 }
 
@@ -60,15 +64,54 @@ impl StudioApp {
                 // kit: los pads quedan solo con los sonidos de ese estilo
                 ui.label(RichText::new("Kit").small().color(DIM));
                 let actual = self.pads.kit.map(|k| crate::templates::KITS[k]).unwrap_or("Elegir…");
+                let actual = self.pads.kit_carpeta.clone().map(|n| format!("Carpeta: {n}")).unwrap_or_else(|| actual.to_string());
+                let mut cargar_dir: Option<PathBuf> = None;
+                let mut pedir_dir = false;
+                let mut quitar_dir: Option<usize> = None;
                 egui::ComboBox::from_id_salt("pads_kit").selected_text(actual).show_ui(ui, |ui| {
                     for (i, n) in crate::templates::KITS.iter().enumerate() {
                         if ui.selectable_label(self.pads.kit == Some(i), *n).clicked() {
                             self.elegir_kit(i);
                         }
                     }
+                    // kits de tus carpetas (los que ya cargaste quedan en la lista)
+                    if !self.settings.kit_dirs.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("TUS CARPETAS").small().color(DIM));
+                    }
+                    for (i, d) in self.settings.kit_dirs.iter().enumerate() {
+                        let pb = PathBuf::from(d);
+                        let n = pb.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| d.clone());
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(self.pads.kit_carpeta.as_deref() == Some(n.as_str()), format!("Carpeta: {n}")).on_hover_text(d).clicked() {
+                                cargar_dir = Some(pb.clone());
+                            }
+                            if ui.small_button("Quitar").on_hover_text("Quitar de la lista (no borra la carpeta)").clicked() {
+                                quitar_dir = Some(i);
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui.button("Cargar kit de una carpeta…").on_hover_text("Elige una carpeta con sonidos (WAV, MP3…): cada uno queda en un pad").clicked() {
+                        pedir_dir = true;
+                    }
                 });
+                if let Some(i) = quitar_dir {
+                    self.settings.kit_dirs.remove(i);
+                    self.save_settings();
+                }
+                if let Some(d) = cargar_dir {
+                    self.kit_de_carpeta(&d);
+                }
+                if pedir_dir {
+                    self.pedir_kit_carpeta();
+                }
                 if ui.add_enabled(self.pads.antes_kit.is_some(), egui::Button::new("Reiniciar")).on_hover_text("Vuelve los pads a como estaban antes de elegir un kit").clicked() {
                     self.reiniciar_pads();
+                }
+                let txt = if self.pads.quitar { "Listo" } else { "Quitar sonidos" };
+                if ui.add(egui::Button::selectable(self.pads.quitar, txt)).on_hover_text("Toca un pad para quitarlo (también: clic derecho o mantener apretado un pad)").clicked() {
+                    self.pads.quitar = !self.pads.quitar;
                 }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Repetir").small().color(DIM));
@@ -154,6 +197,7 @@ impl StudioApp {
             }
             // teclas de la PC (no mientras se escribe en un campo)
             let teclado = !self.plat.mobile && self.tecla_captura.is_none() && !ui.ctx().egui_wants_keyboard_input();
+            let mut quitar_pad: Option<u32> = None;
             for (n_fila, fila) in celdas.chunks(cols).enumerate() {
                 ui.horizontal(|ui| {
                     ui.add_space(margen);
@@ -177,8 +221,24 @@ impl StudioApp {
                         let raton = !self.pads.tactil && resp.is_pointer_button_down_on();
                         let apretado = dedo.is_some() || raton || tecla_abajo;
                         let vel = dedo_nuevo.or(dedo).map(fuerza).or_else(|| if raton { resp.interact_pointer_pos().map(fuerza) } else { None }).unwrap_or(0.9);
+                        // quitar el pad: en modo «Quitar sonidos» al tocarlo, o desde su menú
+                        let mut quitar_este = false;
+                        if self.pads.quitar && (resp.clicked() || dedo_nuevo.is_some()) {
+                            quitar_este = true;
+                        }
+                        resp.context_menu(|ui| {
+                            ui.label(RichText::new(nombre).strong());
+                            if ui.add(egui::Button::new("Quitar este sonido").min_size(Vec2::new(180.0, if self.plat.mobile { 38.0 } else { 24.0 }))).clicked() {
+                                quitar_este = true;
+                                ui.close();
+                            }
+                        });
+                        if quitar_este {
+                            quitar_pad = Some(*id);
+                            continue;
+                        }
                         let golpe_raton = !self.pads.tactil && (resp.drag_started() || resp.clicked() && !self.pads.ultimo.contains_key(&idx));
-                        let mut golpe = dedo_nuevo.is_some() || golpe_raton || tecla_golpe;
+                        let mut golpe = !self.pads.quitar && (dedo_nuevo.is_some() || golpe_raton || tecla_golpe);
                         if apretado && self.pads.repetir > 0.0 {
                             let intervalo = paso_s * self.pads.repetir as f64;
                             if self.pads.ultimo.get(&idx).is_some_and(|t| ahora - t >= intervalo) {
@@ -212,6 +272,13 @@ impl StudioApp {
                         p.rect_filled(r.shrink(3.0), 14, lerp_col(Color32::from_gray(28), lerp_col(c, Color32::WHITE, 0.2), 0.25 + 0.6 * t));
                         p.rect_stroke(r.shrink(3.0), 14, Stroke::new(1.5, lerp_col(c, Color32::WHITE, t)), StrokeKind::Inside);
                         p.text(r.center(), Align2::CENTER_CENTER, nombre, FontId::proportional((l * 0.15).clamp(12.0, 17.0)), Color32::WHITE);
+                        if self.pads.quitar {
+                            // cruz roja en la esquina: tocar el pad lo quita
+                            let cc = r.right_top() + Vec2::new(-18.0, 18.0);
+                            p.circle_filled(cc, 11.0, RED);
+                            p.line_segment([cc + Vec2::new(-4.5, -4.5), cc + Vec2::new(4.5, 4.5)], Stroke::new(2.0, Color32::WHITE));
+                            p.line_segment([cc + Vec2::new(-4.5, 4.5), cc + Vec2::new(4.5, -4.5)], Stroke::new(2.0, Color32::WHITE));
+                        }
                         if !self.plat.mobile && !letra.is_empty() {
                             // la tecla que toca este pad, en una cajita como una tecla (sin el número del pad: confundía)
                             let tam = (l * 0.16).clamp(16.0, 24.0);
@@ -223,6 +290,9 @@ impl StudioApp {
                         }
                     }
                 });
+            }
+            if let Some(id) = quitar_pad {
+                self.quitar_canal(id);
             }
         } else {
             // ---------- acordes de la escala (tocan en el canal melódico elegido)
@@ -361,9 +431,22 @@ impl StudioApp {
     /// Pone el kit del estilo `kit`: los pads quedan solo con sus sonidos.
     fn elegir_kit(&mut self, kit: usize) {
         self.snap();
+        self.guardar_antes_kit();
+        crate::templates::poner_kit(&mut self.p, kit);
+        self.pads.kit = Some(kit);
+        self.pads.kit_carpeta = None;
+        self.fix_selection();
+        self.cambios = true;
+        self.send();
+        let n = self.p.channels.iter().filter(|c| c.inst.is_drum()).count();
+        self.msg = format!("Kit «{}»: {n} sonidos en los pads.", crate::templates::KITS[kit]);
+    }
+
+    /// Guarda (una vez) cómo estaban los pads antes de cambiar de kit, para «Reiniciar».
+    fn guardar_antes_kit(&mut self) {
         if self.pads.antes_kit.is_none() {
             // se guarda cómo estaba la batería, para «Reiniciar»
-            let canales: Vec<Channel> = self.p.channels.iter().filter(|c| c.inst.is_drum()).cloned().collect();
+            let canales: Vec<Channel> = self.p.channels.iter().filter(|c| c.inst.uses_steps()).cloned().collect();
             let ids: Vec<u32> = canales.iter().map(|c| c.id).collect();
             let pasos = self
                 .p
@@ -377,20 +460,103 @@ impl StudioApp {
                 .collect();
             self.pads.antes_kit = Some(AntesKit { canales, pasos });
         }
-        crate::templates::poner_kit(&mut self.p, kit);
-        self.pads.kit = Some(kit);
+    }
+
+    /// Pide la carpeta del kit: en la PC con el selector de Windows, en el teléfono con el de la app.
+    pub(super) fn pedir_kit_carpeta(&mut self) {
+        if self.plat.mobile {
+            self.elegir_kit_dir = true;
+            self.elegir_al_rack = false;
+            self.elegir_audio = Some(None);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(d) = rfd::FileDialog::new().set_title("Carpeta con los sonidos del kit").set_directory(&self.plat.export_dir).pick_folder() {
+            self.kit_de_carpeta(&d);
+        }
+    }
+
+    /// Carga una carpeta de sonidos como kit: cada audio (hasta 16, por nombre) queda en un pad.
+    /// Los pads de antes se guardan para «Reiniciar». Busca también en sus subcarpetas.
+    pub(super) fn kit_de_carpeta(&mut self, dir: &std::path::Path) {
+        fn juntar(d: &std::path::Path, out: &mut Vec<PathBuf>, prof: u32) {
+            let Ok(it) = std::fs::read_dir(d) else { return };
+            let mut v: Vec<PathBuf> = it.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect();
+            v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
+            for p in v.iter().filter(|p| p.is_file() && crate::media::is_audio(p)) {
+                out.push(p.clone());
+            }
+            if prof < 2 {
+                for p in v.iter().filter(|p| p.is_dir()) {
+                    juntar(p, out, prof + 1);
+                }
+            }
+        }
+        let mut archivos = vec![];
+        juntar(dir, &mut archivos, 0);
+        let nombre_kit = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Kit".into());
+        if archivos.is_empty() {
+            self.msg = format!("La carpeta «{nombre_kit}» no tiene audios (WAV, MP3, OGG, FLAC…).");
+            return;
+        }
+        let total = archivos.len();
+        archivos.truncate(16);
+        // primero se copian y se prueban los audios; si ninguno sirve, no se toca nada
+        let mut listos: Vec<(String, String)> = vec![];
+        for f in &archivos {
+            let Ok(n) = crate::media::import_file(&self.plat.data_dir, f) else { continue };
+            if self.load_now(&n).is_some() {
+                let nom: String = f.file_stem().map(|s| s.to_string_lossy().chars().take(22).collect()).unwrap_or_else(|| "Sonido".into());
+                listos.push((n, nom));
+            }
+        }
+        if listos.is_empty() {
+            self.msg = format!("No se pudo abrir ningún audio de «{nombre_kit}».");
+            return;
+        }
+        self.snap();
+        self.guardar_antes_kit();
+        // fuera los pads de antes (y lo que tenían escrito)
+        let viejos: Vec<u32> = self.p.channels.iter().filter(|c| c.inst.uses_steps()).map(|c| c.id).collect();
+        for pat in &mut self.p.patterns {
+            for id in &viejos {
+                pat.steps.remove(id);
+                pat.notes.remove(id);
+            }
+        }
+        self.p.autos.retain(|a| a.target.channel().is_none_or(|c| !viejos.contains(&c)));
+        let otros: Vec<Channel> = self.p.channels.drain(..).filter(|c| !c.inst.uses_steps()).collect();
+        let mut nuevos = vec![];
+        for (n, nom) in listos {
+            let id = self.p.new_id();
+            let mut c = Channel::new(id, Inst::Sampler);
+            c.name = nom;
+            c.smp.file = n;
+            c.smp.oneshot = true;
+            c.vol = 0.8;
+            nuevos.push(c);
+        }
+        let n = nuevos.len();
+        nuevos.extend(otros);
+        self.p.channels = nuevos;
+        self.pads.kit = None;
+        self.pads.kit_carpeta = Some(nombre_kit.clone());
         self.fix_selection();
         self.cambios = true;
         self.send();
-        let n = self.p.channels.iter().filter(|c| c.inst.is_drum()).count();
-        self.msg = format!("Kit «{}»: {n} sonidos en los pads.", crate::templates::KITS[kit]);
+        let d = dir.to_string_lossy().to_string();
+        if !self.settings.kit_dirs.contains(&d) {
+            self.settings.kit_dirs.push(d);
+            self.save_settings();
+        }
+        self.msg = if total > 16 { format!("Kit «{nombre_kit}»: {n} sonidos en los pads (la carpeta tiene {total}; caben 16).") } else { format!("Kit «{nombre_kit}»: {n} sonidos en los pads.") };
     }
 
     /// Vuelve la batería a como estaba antes de elegir un kit.
     fn reiniciar_pads(&mut self) {
         let Some(antes) = self.pads.antes_kit.take() else { return };
         self.snap();
-        let ahora: Vec<u32> = self.p.channels.iter().filter(|c| c.inst.is_drum()).map(|c| c.id).collect();
+        let ahora: Vec<u32> = self.p.channels.iter().filter(|c| c.inst.uses_steps()).map(|c| c.id).collect();
         for pat in &mut self.p.patterns {
             for id in &ahora {
                 pat.steps.remove(id);
@@ -398,7 +564,7 @@ impl StudioApp {
             }
         }
         self.p.autos.retain(|a| a.target.channel().is_none_or(|c| !ahora.contains(&c) || antes.canales.iter().any(|x| x.id == c)));
-        let otros: Vec<Channel> = self.p.channels.drain(..).filter(|c| !c.inst.is_drum()).collect();
+        let otros: Vec<Channel> = self.p.channels.drain(..).filter(|c| !c.inst.uses_steps()).collect();
         self.p.channels = antes.canales;
         self.p.channels.extend(otros);
         for (pid, st, no) in antes.pasos {
@@ -412,10 +578,32 @@ impl StudioApp {
             self.p.channels.push(Channel::new(id, Inst::Kick));
         }
         self.pads.kit = None;
+        self.pads.kit_carpeta = None;
         self.fix_selection();
         self.cambios = true;
         self.send();
         self.msg = "Pads como estaban antes de elegir el kit.".into();
+    }
+
+    /// Quita un canal (pad) con todo lo que tenía escrito. Se puede deshacer.
+    pub(super) fn quitar_canal(&mut self, id: u32) {
+        if self.p.channels.len() <= 1 {
+            self.msg = "Tiene que quedar al menos un sonido.".into();
+            return;
+        }
+        let nombre = self.p.channel(id).map(|c| c.name.clone()).unwrap_or_default();
+        self.snap();
+        self.p.channels.retain(|x| x.id != id);
+        for p in &mut self.p.patterns {
+            p.steps.remove(&id);
+            p.notes.remove(&id);
+        }
+        self.p.audio_clips.retain(|a| a.ch != id);
+        self.p.autos.retain(|a| a.target.channel() != Some(id));
+        self.fix_selection();
+        self.send();
+        self.plugins_reload_all();
+        self.msg = format!("Sonido «{nombre}» quitado (Deshacer para volver).");
     }
 
     /// Pad «+»: carga un audio tuyo (de fuera de la app) como pad nuevo.

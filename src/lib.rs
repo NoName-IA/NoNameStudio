@@ -1,4 +1,5 @@
 //! NoName Studio — estudio de producción musical nativo (Windows y Android).
+pub mod analisis;
 pub mod app;
 #[cfg(windows)]
 pub mod asociacion;
@@ -14,7 +15,6 @@ pub mod midi;
 #[cfg(windows)]
 pub mod plugin_host;
 pub mod templates;
-#[cfg(not(target_os = "android"))]
 pub mod ruido;
 pub mod project;
 
@@ -62,7 +62,7 @@ pub fn run_desktop(autotest: bool, plugins: Option<String>, archivo: Option<std:
         "NoName Studio",
         options,
         Box::new(move |cc| {
-            let mut app = StudioApp::new(cc, Platform { data_dir, export_dir, mobile: movil.is_some() });
+            let mut app = StudioApp::new(cc, Platform { data_dir, export_dir, audio_dir: None, mobile: movil.is_some() });
             if let Some(f) = archivo {
                 app.abrir_al_iniciar(f);
             }
@@ -86,9 +86,18 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let public = std::path::PathBuf::from("/storage/emulated/0/Music/NoName Studio");
     let export_dir = if std::fs::create_dir_all(&public).is_ok() && std::fs::write(public.join(".probe"), b"ok").is_ok() {
         let _ = std::fs::remove_file(public.join(".probe"));
+        public.clone()
+    } else {
+        external.clone()
+    };
+    // las canciones (MP3/WAV) van a Música/NoName Studio aunque ahí no se puedan guardar otros
+    // archivos: Android 11+ solo deja crear audio en Música (por eso la prueba es con un .wav)
+    let prueba = public.join("noname-prueba.wav");
+    let audio_dir = if std::fs::create_dir_all(&public).is_ok() && std::fs::write(&prueba, b"RIFF").is_ok() {
+        let _ = std::fs::remove_file(&prueba);
         public
     } else {
-        external
+        export_dir.clone()
     };
     audio::ACTIVIDAD.store(app.activity_as_ptr(), std::sync::atomic::Ordering::Relaxed);
     let _ = audio::APP_ANDROID.set(app.clone());
@@ -99,7 +108,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         "NoName Studio",
         options,
         Box::new(move |cc| {
-            let mut app = StudioApp::new(cc, Platform { data_dir: internal, export_dir, mobile: true });
+            let mut app = StudioApp::new(cc, Platform { data_dir: internal, export_dir, audio_dir: Some(audio_dir), mobile: true });
             if let Some(f) = archivo {
                 app.abrir_al_iniciar(f);
             }

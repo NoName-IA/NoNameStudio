@@ -275,9 +275,18 @@ impl StudioApp {
                                         self.borrar_clip(k, i);
                                         cerrar = true;
                                     }
-                                    if boton(ui, "⋯ Más") {
+                                    if boton(ui, "Más opciones…") {
                                         mas = true;
                                         cerrar = true;
+                                    }
+                                    // volumen: del clip de audio y de su pista
+                                    ui.separator();
+                                    if k == Kind::Audio {
+                                        let id = self.id_de_clip(k, i);
+                                        self.fila_volumen_clip(ui, id, 130.0);
+                                    }
+                                    if let Some((t, _, _)) = self.lugar_de_clip(k, i) {
+                                        self.fila_volumen_pista(ui, t, 130.0);
                                     }
                                 }
                                 None => {
@@ -313,23 +322,25 @@ impl StudioApp {
     /// Copiar / cortar / pegar en el menú de clic derecho (PC). Devuelve si hay que cerrar el menú.
     pub(super) fn menu_portapapeles(&mut self, ui: &mut Ui, kind: Kind, idx: usize, step: u32) -> bool {
         let mut cerrar = false;
+        let alto = if self.plat.mobile { 36.0 } else { 26.0 };
         ui.horizontal(|ui| {
-            if ui.button("Copiar").clicked() {
+            let w = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+            if ui.add(egui::Button::new("Copiar").min_size(Vec2::new(w, alto))).clicked() {
                 self.copiar_clip(kind, idx);
                 cerrar = true;
             }
-            if ui.button("Cortar").clicked() {
+            if ui.add(egui::Button::new("Cortar").min_size(Vec2::new(w, alto))).clicked() {
                 self.cortar_clip(kind, idx);
                 cerrar = true;
             }
-            if ui.add_enabled(self.pl_copia.is_some(), egui::Button::new("Pegar aquí")).clicked() {
+            if ui.add_enabled(self.pl_copia.is_some(), egui::Button::new("Pegar aquí").min_size(Vec2::new(w, alto))).clicked() {
                 if let Some((t, _, _)) = self.lugar_de_clip(kind, idx) {
                     self.pegar_en(t, step);
                 }
                 cerrar = true;
             }
         });
-        if kind == Kind::Pat && ui.button("Hacer único (su propio patrón)").clicked() {
+        if kind == Kind::Pat && ui.add(egui::Button::new("Hacer único (su propio patrón)").frame(false).min_size(Vec2::new(ui.available_width(), alto)).right_text("")).clicked() {
             self.hacer_unico(idx);
             cerrar = true;
         }

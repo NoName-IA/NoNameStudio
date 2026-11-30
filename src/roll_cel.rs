@@ -35,7 +35,8 @@ fn boton_redondo(ui: &mut Ui, rotulo: &str, encendido: bool, dibujo: impl FnOnce
 impl StudioApp {
     /// ¿El Piano Roll está a pantalla completa con el diseño estilo FL Studio? (teléfono y PC)
     pub(super) fn roll_cel(&self) -> bool {
-        self.roll_es_completo()
+        // la PC tiene su propio diseño (cabecera arriba, barra de herramientas y fuerza abajo)
+        self.roll_es_completo() && self.plat.mobile
     }
 
     /// Barra de transporte de abajo: teclado, grabar, inicio, play, tempo, más y salir.

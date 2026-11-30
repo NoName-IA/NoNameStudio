@@ -21,6 +21,12 @@ pub(super) enum Win {
     Retune(u32),
     /// efectos NN de un canal (0 = master)
     Efectos(u32),
+    /// sonidos parecidos a un clip
+    Similares(u32),
+    Afinador,
+    Latencia,
+    MidiMap,
+    AutoMix,
 }
 
 pub(super) struct TakeView {
@@ -155,6 +161,89 @@ impl StudioApp {
             }
             "micro" => {
                 self.mic_panel = true;
+                return;
+            }
+            // capturas: menú «⋮» de la pista 1, Pads en modo quitar, menú del clip en el teléfono
+            "menu_audio" => {
+                if let Some((i, c)) = self.p.audio_clips.iter().enumerate().last() {
+                    self.pl_menu = Some(PlMenu { kind: Kind::Audio, id: c.id, idx: i, pos: Pos2::new(500.0, 150.0), step: c.start, opened: 0 });
+                }
+                return;
+            }
+            "menu_pista" => {
+                self.pl_menu_pista = Some((0, Pos2::new(240.0, 160.0), 0));
+                return;
+            }
+            // capturas de lo agregado después: menú «+ Añadir pista», pista de guitarra con su
+            // amplificador, herramientas y una pista en un grupo
+            "pista_nueva" => {
+                self.menu_pista_nueva = Some((Pos2::new(20.0, 120.0), 0));
+                return;
+            }
+            "guitarra" => {
+                self.nueva_pista(super::pistas_extra::TipoPista::Guitarra);
+                return;
+            }
+            "afinador" => {
+                self.open_win(Win::Afinador);
+                return;
+            }
+            "latencia" => {
+                self.open_win(Win::Latencia);
+                return;
+            }
+            "midimap" => {
+                self.open_win(Win::MidiMap);
+                return;
+            }
+            "automix" => {
+                self.open_win(Win::AutoMix);
+                return;
+            }
+            // pruebas de las herramientas sobre el último clip de audio
+            "h_split" | "h_midi" | "h_tempo" | "h_limpiar" | "h_robot" | "h_similares" | "h_mis" => {
+                let Some(id) = self.p.audio_clips.last().map(|c| c.id) else { return };
+                match which {
+                    "h_split" => self.separar_clip(id, crate::analisis::Separar::Cuatro),
+                    "h_midi" => self.audio_a_midi_clip(id),
+                    "h_tempo" => self.marcar_tempo_clip(id),
+                    "h_limpiar" => self.limpiar_voz_clip(id),
+                    "h_robot" => self.cambiar_voz_clip(id, 4),
+                    "h_similares" => self.similares_clip(id),
+                    _ => self.a_mis_sonidos(id),
+                }
+                return;
+            }
+            "h_congelar" => {
+                if let Some(id) = self.p.channels.iter().find(|c| c.inst == Inst::Kick).map(|c| c.id) {
+                    self.congelar_canal(id);
+                }
+                return;
+            }
+            "h_automix" => {
+                self.open_win(Win::AutoMix);
+                self.automix_empezar();
+                return;
+            }
+            "grupo" => {
+                let id = self.p.new_id();
+                self.p.grupos.push(GrupoP { id, nombre: "Batería".into(), vol: 1.0, mute: false, solo: false, plegado: false, color: PALETTE[4] });
+                for t in 0..2 {
+                    self.p.pista_mut(t).grupo = id;
+                }
+                self.send();
+                return;
+            }
+            "pads_quitar" => {
+                self.view = View::Pads;
+                self.ver_vista = true;
+                self.pads.quitar = true;
+                return;
+            }
+            "barra_clip" => {
+                if let Some(i) = self.p.playlist.iter().position(|c| c.track == 0) {
+                    self.pl_barra = Some(Barra { clip: Some((Kind::Pat, i, self.id_de_clip(Kind::Pat, i))), ancla: Pos2::new(300.0, 200.0), track: 0, step: 0, cuadros: 0 });
+                }
                 return;
             }
             // pruebas de pistas: elegir la 2, elegir un clip, y borrar / duplicar / subir la pista 2
@@ -390,6 +479,11 @@ impl StudioApp {
             Win::Retune(_) => "Retune — edita la voz nota por nota".into(),
             Win::Efectos(0) => "Efectos — Master".into(),
             Win::Efectos(id) => format!("Efectos — {}", cn(id)),
+            Win::Similares(_) => "Sonidos similares".into(),
+            Win::Afinador => "Afinador".into(),
+            Win::Latencia => "Prueba de latencia".into(),
+            Win::MidiMap => "Mapeos MIDI".into(),
+            Win::AutoMix => "AutoMix".into(),
         }
     }
 
@@ -401,7 +495,7 @@ impl StudioApp {
                 Win::Eq(Some(id)) | Win::Comp(id) | Win::Wave(id) | Win::Tune(id) | Win::Sampler(id) => self.p.channel(id).is_some(),
                 Win::Inserts(id) if id != 0 => self.p.channel(id).is_some(),
                 Win::Auto(id) => self.p.auto_clip(id).is_some(),
-                Win::Clip(id) | Win::Retune(id) => self.p.audio_clip(id).is_some(),
+                Win::Clip(id) | Win::Retune(id) | Win::Similares(id) => self.p.audio_clip(id).is_some(),
                 Win::Efectos(id) if id != 0 => self.p.channel(id).is_some(),
                 _ => true,
             };
@@ -447,6 +541,11 @@ impl StudioApp {
                     Win::Settings => self.settings_window(ui),
                     Win::Retune(id) => self.retune_window(ui, id),
                     Win::Efectos(ch) => self.efectos_window(ui, ch),
+                    Win::Similares(id) => self.similares_window(ui, id),
+                    Win::Afinador => self.afinador_window(ui),
+                    Win::Latencia => self.latencia_window(ui),
+                    Win::MidiMap => self.midimap_window(ui),
+                    Win::AutoMix => self.automix_window(ui),
                     Win::Micro => {
                         ui.label("El micrófono ahora está en el panel de abajo.");
                     }
