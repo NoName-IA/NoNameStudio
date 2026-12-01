@@ -37,6 +37,8 @@ pub(super) enum Win {
     Instrumentos,
     /// buscar e instalar una versión nueva
     Actualizar,
+    /// qué trae esta versión
+    Novedades,
 }
 
 pub(super) struct TakeView {
@@ -189,6 +191,10 @@ impl StudioApp {
                 self.sel_ch = id;
                 self.view = View::Rack;
                 self.send();
+                return;
+            }
+            "novedades" => {
+                self.open_win(Win::Novedades);
                 return;
             }
             "campana" => {
@@ -625,6 +631,7 @@ impl StudioApp {
             Win::Paleta => "Paleta: loops que combinan".into(),
             Win::Separador => "Separar y recrear una canción".into(),
             Win::Actualizar => "Actualizar NoName Studio".into(),
+            Win::Novedades => "Novedades".into(),
             Win::Instrumentos => match self.nav_inst.para {
                 ParaQue::Cambiar(_) => "Cambiar instrumento".into(),
                 _ => "Agregar instrumento".into(),
@@ -665,7 +672,7 @@ impl StudioApp {
                 .collapsible(true)
                 .default_pos(Pos2::new(120.0 + i as f32 * 30.0, 110.0 + i as f32 * 30.0))
                 .frame(Frame::window(&ctx.global_style()).fill(Color32::from_gray(25)));
-            let dialogo = matches!(w, Win::Settings | Win::Instrumentos | Win::Actualizar);
+            let dialogo = matches!(w, Win::Settings | Win::Instrumentos | Win::Actualizar | Win::Novedades);
             if dialogo || self.plat.mobile {
                 // como un cuadro de diálogo: aparece al centro y, si no entra, se desliza;
                 // se puede arrastrar desde la barra de título (también en el teléfono)
@@ -711,6 +718,7 @@ impl StudioApp {
                     Win::Paleta => self.paleta_window(ui),
                     Win::Separador => self.separador_window(ui),
                     Win::Actualizar => self.actualizar_window(ui),
+                    Win::Novedades => self.novedades_window(ui),
                     Win::Instrumentos => {
                         if !self.instrumentos_window(ui) {
                             self.wins.retain(|x| *x != Win::Instrumentos);

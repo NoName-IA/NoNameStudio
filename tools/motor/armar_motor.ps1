@@ -1,4 +1,4 @@
-# Arma el motor de separación con IA que va dentro de la app de PC (carpeta motor\ junto al .exe):
+﻿# Arma el motor de separación con IA que va dentro de la app de PC (carpeta motor\ junto al .exe):
 #   motor\python\  Python portátil 3.13 con audio-separator, torch (CPU) y Basic Pitch
 #   motor\modelos\ los modelos de Alta y Máxima (Mel-Band RoFormer, Demucs, Demucs afinado y de 6 pistas)
 # Así otra PC no necesita instalar Python ni bajar nada.

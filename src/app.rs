@@ -54,6 +54,8 @@ mod utilidades_ui;
 mod roll_pc;
 #[path = "banco_ui.rs"]
 mod banco_ui;
+#[path = "novedades_ui.rs"]
+mod novedades_ui;
 #[path = "actualizar_ui.rs"]
 mod actualizar_ui;
 use actualizar_ui::Actualiz;
@@ -1753,6 +1755,10 @@ impl StudioApp {
             if ui.button("Guardar como…").clicked() {
                 ui.close();
                 self.guardar(true);
+            }
+            if ui.button("Novedades de esta versión").clicked() {
+                ui.close();
+                self.open_win(Win::Novedades);
             }
             if ui.button("Buscar actualización…").on_hover_text("Mira en GitHub si hay una versión nueva de NoName Studio y la instala").clicked() {
                 ui.close();

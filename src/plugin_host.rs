@@ -297,7 +297,7 @@ unsafe extern "C" fn is_read(s: *const clap_istream, buf: *mut c_void, size: u64
 pub fn instantiate(path: &str, id: &str, uid: u32, sr: f64, state: &str) -> Result<Arc<Shared>, String> {
     let lib = load_lib(path)?;
     let fac = factory(&lib).ok_or("El plugin no tiene fábrica")?;
-    let strings = vec![CString::new("NoName Studio").unwrap(), CString::new("NoName").unwrap(), CString::new("").unwrap(), CString::new("1.1.0").unwrap()];
+    let strings = vec![CString::new("NoName Studio").unwrap(), CString::new("NoName").unwrap(), CString::new("").unwrap(), CString::new(env!("CARGO_PKG_VERSION")).unwrap()];
     let mut hd = Box::new(HostData { callback: AtomicBool::new(false), restart: AtomicBool::new(false), closed: AtomicBool::new(false), resize: AtomicU64::new(0) });
     let host = Box::new(clap_host {
         clap_version: CLAP_VERSION,

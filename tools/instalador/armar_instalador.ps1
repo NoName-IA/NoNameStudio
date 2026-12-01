@@ -1,4 +1,4 @@
-# Arma el instalador de PC: NoNameStudio.exe (release) + motor de separación (Python portátil y modelos).
+﻿# Arma el instalador de PC: NoNameStudio.exe (release) + motor de separación (Python portátil y modelos).
 # Resultado: instalador\salida\NoNameStudio-Setup-<versión>.exe (~1,5–2 GB; los modelos casi no se comprimen).
 # Si la carpeta motor\ no existe, primero corre tools\motor\armar_motor.ps1.
 # Uso: powershell -ExecutionPolicy Bypass -File tools\instalador\armar_instalador.ps1

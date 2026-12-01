@@ -77,6 +77,8 @@ impl StudioApp {
             self.actualiz.auto = true;
             #[cfg(not(target_os = "android"))]
             actualizar::limpiar();
+            // primera vez con esta versión: sus novedades
+            self.novedades_al_abrir();
             // NN_SIN_ACTUALIZAR=1: no buscar (pruebas)
             if std::env::var("NN_SIN_ACTUALIZAR").is_err() {
                 self.buscar_actualizacion(false);

@@ -122,6 +122,8 @@ pub(super) struct Settings {
     pub act_omitida: String,
     /// actualizaciones manuales: no se bajan solas; la campana de arriba avisa cuando hay una nueva
     pub act_manual: bool,
+    /// última versión con la que se abrió la app (para mostrar sus novedades una vez)
+    pub version_vista: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -183,6 +185,7 @@ impl Default for Settings {
             zoom_vinculado: false,
             act_omitida: String::new(),
             act_manual: false,
+            version_vista: String::new(),
         }
     }
 }
