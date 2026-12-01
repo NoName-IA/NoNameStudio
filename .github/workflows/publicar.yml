@@ -1,0 +1,71 @@
+# Publica la versión para el actualizador de la app.
+# Cada vez que llega a main un commit que cambia Cargo.toml o dist/, si todavía no existe el Release
+# v<versión de Cargo.toml>, lo crea con dist/NoNameStudio.exe y dist/NoNameStudio.apk y con el texto
+# de esa versión en NOVEDADES.md. Así las apps (PC y teléfono) detectan la versión nueva solas.
+# Para sacar una versión: subir el número en Cargo.toml, escribir su sección en NOVEDADES.md,
+# armar el .exe y el APK en dist/ y hacer commit + push.
+name: Publicar versión
+
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml", "dist/**", "NOVEDADES.md", ".github/workflows/publicar.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versión
+        id: v
+        run: |
+          ver=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "Versión: $ver"
+
+      - name: ¿Ya está publicada?
+        id: existe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v${{ steps.v.outputs.ver }}" > /dev/null 2>&1; then
+            echo "si=1" >> "$GITHUB_OUTPUT"
+            echo "La v${{ steps.v.outputs.ver }} ya existe: no se hace nada."
+          else
+            echo "si=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notas desde NOVEDADES.md
+        if: steps.existe.outputs.si == '0'
+        run: |
+          awk -v v="## ${{ steps.v.outputs.ver }}" '
+            $0 == v { dentro = 1; next }
+            /^## / && dentro { exit }
+            dentro { print }
+          ' NOVEDADES.md > notas.md
+          if [ ! -s notas.md ]; then echo "Versión ${{ steps.v.outputs.ver }}" > notas.md; fi
+          cat notas.md
+
+      - name: Revisar los archivos
+        if: steps.existe.outputs.si == '0'
+        run: |
+          ls -l dist/NoNameStudio.exe dist/NoNameStudio.apk
+          # que no sean punteros vacíos ni archivos rotos
+          test "$(stat -c %s dist/NoNameStudio.exe)" -gt 1000000
+          test "$(stat -c %s dist/NoNameStudio.apk)" -gt 1000000
+
+      - name: Crear el Release
+        if: steps.existe.outputs.si == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.v.outputs.ver }}" \
+            dist/NoNameStudio.exe dist/NoNameStudio.apk \
+            --title "NoName Studio ${{ steps.v.outputs.ver }}" \
+            --notes-file notas.md \
+            --target "${{ github.sha }}"
