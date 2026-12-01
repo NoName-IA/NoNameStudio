@@ -1413,8 +1413,9 @@ pub fn a_archivo(p: &Project) -> serde_json::Result<String> {
     let cuerpo = serde_json::to_string_pretty(p)?;
     let resto = cuerpo.strip_prefix('{').unwrap_or(&cuerpo);
     Ok(format!(
-        "{{\n  \"formato\": \"{FORMATO}\",\n  \"creado_con\": \"NoName Studio {}\",{resto}",
-        env!("CARGO_PKG_VERSION")
+        "{{\n  \"formato\": \"{FORMATO}\",\n  \"creado_con\": \"NoName Studio {}\",\n  \"programa_de\": \"{}\",{resto}",
+        env!("CARGO_PKG_VERSION"),
+        crate::AUTOR
     ))
 }
 

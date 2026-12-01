@@ -6,6 +6,13 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.2
+
+### La app
+- Nueva ventana «Acerca de NoName Studio»: toca el logo de arriba (o Archivo > Acerca de) para ver la versión, el creador, la licencia y los créditos.
+- Licencia de uso gratuito: se puede descargar y usar gratis, y la música que hagas es tuya.
+- Las canciones exportadas (WAV y MP3) llevan en sus datos que se hicieron con NoName Studio.
+
 ## 1.2.1
 
 ### Instrumentos

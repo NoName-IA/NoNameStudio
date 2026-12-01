@@ -79,7 +79,7 @@ pub fn export_full(proj: &Project, bank: &Bank, dir: &Path, fmt: Format, opts: &
             }
             secs = audio.len() as f32 / 2.0 / sr as f32;
             let name = format!("{:02} - {}.wav", k + 1, safe_name(&proj.channels[i].name));
-            let bytes = if opts.bits == 24 { wav24(&audio, sr) } else { wav_bytes(&audio.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect::<Vec<_>>(), sr) };
+            let bytes = firmar_wav(if opts.bits == 24 { wav24(&audio, sr) } else { wav_bytes(&audio.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect::<Vec<_>>(), sr) });
             std::fs::write(folder.join(&name), bytes).map_err(|e| format!("No se pudo escribir {name}: {e}"))?;
             written += 1;
         }
@@ -103,10 +103,10 @@ pub fn export_full(proj: &Project, bank: &Bank, dir: &Path, fmt: Format, opts: &
         Format::Mp3 => {
             let kbps = [128, 192, 256, 320].into_iter().find(|b| *b == opts.kbps).unwrap_or(320);
             let cfg = shine_rs::Mp3EncoderConfig::new().sample_rate(sr).bitrate(kbps).channels(2).stereo_mode(shine_rs::StereoMode::Stereo);
-            shine_rs::encode_pcm_to_mp3(cfg, &pcm).map_err(|e| format!("Error MP3: {e:?}"))?
+            firmar_mp3(shine_rs::encode_pcm_to_mp3(cfg, &pcm).map_err(|e| format!("Error MP3: {e:?}"))?)
         }
-        _ if opts.bits == 24 => wav24(&audio.iter().map(|x| x * k).collect::<Vec<_>>(), sr),
-        _ => wav_bytes(&pcm, sr),
+        _ if opts.bits == 24 => firmar_wav(wav24(&audio.iter().map(|x| x * k).collect::<Vec<_>>(), sr)),
+        _ => firmar_wav(wav_bytes(&pcm, sr)),
     };
     std::fs::write(&path, bytes).map_err(|e| format!("No se pudo escribir {}: {e}", path.display()))?;
     let scaled: Vec<f32> = audio.iter().map(|x| x * k).collect();
@@ -123,6 +123,72 @@ pub fn safe_name(s: &str) -> String {
 /// Compatibilidad: exporta sin preparación extra. Devuelve (ruta, duración s, pico dBFS).
 pub fn export(proj: &Project, bank: &Bank, dir: &Path, fmt: Format, progress: &AtomicU32, cancel: &AtomicBool) -> Result<(PathBuf, f32, f32), String> {
     export_full(proj, bank, dir, fmt, &Opts::default(), progress, cancel, &mut |_| {}).map(|d| (d.path, d.secs, d.peak_db))
+}
+
+/// Texto que va dentro de cada canción exportada: con qué programa se hizo y quién lo creó.
+pub fn firma_texto() -> String {
+    format!("NoName Studio {} - creado por {}", env!("CARGO_PKG_VERSION"), crate::AUTOR)
+}
+
+/// WAV exportado: agrega al final un bloque LIST/INFO con el programa (ISFT) y el crédito (ICMT).
+/// Los reproductores lo muestran en «Propiedades > Detalles» y lo ignoran al sonar.
+pub fn firmar_wav(mut v: Vec<u8>) -> Vec<u8> {
+    if v.len() < 12 || &v[0..4] != b"RIFF" {
+        return v;
+    }
+    let campo = |id: &[u8; 4], texto: &str| -> Vec<u8> {
+        let mut t: Vec<u8> = texto.bytes().filter(|b| b.is_ascii()).collect();
+        t.push(0);
+        if t.len() % 2 == 1 {
+            t.push(0);
+        }
+        let mut c = id.to_vec();
+        c.extend_from_slice(&(t.len() as u32).to_le_bytes());
+        c.extend_from_slice(&t);
+        c
+    };
+    let mut info = b"INFO".to_vec();
+    info.extend(campo(b"ISFT", &firma_texto()));
+    info.extend(campo(b"ICMT", &format!("Hecho con NoName Studio, creado por {}", crate::AUTOR)));
+    if v.len() % 2 == 1 {
+        v.push(0);
+    }
+    v.extend_from_slice(b"LIST");
+    v.extend_from_slice(&(info.len() as u32).to_le_bytes());
+    v.extend_from_slice(&info);
+    let riff = (v.len() - 8) as u32;
+    v[4..8].copy_from_slice(&riff.to_le_bytes());
+    v
+}
+
+/// MP3 exportado: etiqueta ID3v2.3 al principio con el programa (TSSE) y el crédito (COMM).
+pub fn firmar_mp3(mp3: Vec<u8>) -> Vec<u8> {
+    let marco = |id: &[u8; 4], cuerpo: Vec<u8>| -> Vec<u8> {
+        let mut m = id.to_vec();
+        m.extend_from_slice(&(cuerpo.len() as u32).to_be_bytes());
+        m.extend_from_slice(&[0, 0]);
+        m.extend(cuerpo);
+        m
+    };
+    // texto en ISO-8859-1 (código 0)
+    let latin = |t: &str| -> Vec<u8> { t.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect() };
+    let mut tsse = vec![0u8];
+    tsse.extend(latin(&firma_texto()));
+    let mut comm = vec![0u8];
+    comm.extend_from_slice(b"spa");
+    comm.push(0);
+    comm.extend(latin(&format!("Hecho con NoName Studio, creado por {}", crate::AUTOR)));
+    let mut marcos = marco(b"TSSE", tsse);
+    marcos.extend(marco(b"COMM", comm));
+    let n = marcos.len() as u32;
+    // tamaño «syncsafe» (7 bits por byte)
+    let tam = [((n >> 21) & 0x7f) as u8, ((n >> 14) & 0x7f) as u8, ((n >> 7) & 0x7f) as u8, (n & 0x7f) as u8];
+    let mut v = b"ID3".to_vec();
+    v.extend_from_slice(&[3, 0, 0]);
+    v.extend_from_slice(&tam);
+    v.extend(marcos);
+    v.extend(mp3);
+    v
 }
 
 pub fn wav_bytes(pcm: &[i16], sr: u32) -> Vec<u8> {

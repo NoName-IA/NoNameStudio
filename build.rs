@@ -52,8 +52,11 @@ BEGIN
   BEGIN
     BLOCK "0C0A04B0"
     BEGIN
-      VALUE "CompanyName", "NoName Studio"
-      VALUE "FileDescription", "NoName Studio"
+      VALUE "CompanyName", "Brandon Alvis"
+      VALUE "FileDescription", "NoName Studio - estudio de musica"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Brandon Alvis. Todos los derechos reservados."
+      VALUE "Comments", "Creado por Brandon Alvis"
+      VALUE "InternalName", "NoNameStudio"
       VALUE "ProductName", "NoName Studio"
       VALUE "FileVersion", "{ver}"
       VALUE "ProductVersion", "{ver}"

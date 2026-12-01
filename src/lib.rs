@@ -1,4 +1,9 @@
 //! NoName Studio — estudio de producción musical nativo (Windows y Android).
+/// Quien creó NoName Studio (ventana «Acerca de», propiedades del .exe y archivos exportados).
+pub const AUTOR: &str = "Brandon Alvis";
+/// Año del copyright.
+pub const ANIO: &str = "2026";
+
 pub mod actualizar;
 pub mod analisis;
 pub mod recrear;

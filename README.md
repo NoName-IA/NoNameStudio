@@ -192,3 +192,10 @@ cargo run --example convertir -- proyecto.nns.json   # pasa un proyecto viejo al
 ## Hecho con
 
 [Rust](https://www.rust-lang.org) · [egui](https://github.com/emilk/egui) · [cpal](https://github.com/RustAudio/cpal) · [symphonia](https://github.com/pdeljanov/Symphonia) · [midir](https://github.com/Boddlnagg/midir) · [CLAP](https://cleveraudio.org) · [rustysynth](https://github.com/sinshu/rustysynth) · [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS)
+
+## Licencia
+
+NoName Studio es **gratis para descargar y usar**, y la música que hagas con él es tuya. Lo que no se
+permite es cambiarle el nombre, quitarle los créditos, repartir versiones modificadas o venderlo.
+Los detalles están en [LICENSE](LICENSE). Los componentes de terceros (como el banco de sonidos
+GeneralUser GS y las bibliotecas de «Hecho con») siguen sus propias licencias.

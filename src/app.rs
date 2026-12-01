@@ -54,6 +54,8 @@ mod utilidades_ui;
 mod roll_pc;
 #[path = "banco_ui.rs"]
 mod banco_ui;
+#[path = "acerca_ui.rs"]
+mod acerca_ui;
 #[path = "novedades_ui.rs"]
 mod novedades_ui;
 #[path = "actualizar_ui.rs"]
@@ -1417,7 +1419,11 @@ impl StudioApp {
         let con_titulo = !compact && libre > 1080.0;
         let con_rotulos = !compact && extra > 235.0;
         if let Some(t) = &self.logo {
-            ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(30.0))).on_hover_text(concat!("NoName Studio ", env!("CARGO_PKG_VERSION")));
+            // tocar el logo abre «Acerca de»
+            let r = ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(30.0)).sense(Sense::click())).on_hover_text(concat!("NoName Studio ", env!("CARGO_PKG_VERSION"), " · Acerca de"));
+            if r.clicked() {
+                self.alternar_win(Win::AcercaDe);
+            }
         }
         // en el teléfono el nombre del proyecto va al principio, siempre a la vista
         if compact {
@@ -1755,6 +1761,10 @@ impl StudioApp {
             if ui.button("Guardar como…").clicked() {
                 ui.close();
                 self.guardar(true);
+            }
+            if ui.button("Acerca de NoName Studio").clicked() {
+                ui.close();
+                self.open_win(Win::AcercaDe);
             }
             if ui.button("Novedades de esta versión").clicked() {
                 ui.close();
