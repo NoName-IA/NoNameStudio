@@ -214,6 +214,10 @@ impl StudioApp {
                     self.send();
                 }
             });
+            if boton(ui, if gr.plegado { "Desplegar el grupo" } else { "Plegar el grupo (sus pistas en una fila)" }) {
+                self.plegar_grupo(g);
+                *cerrar = true;
+            }
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 8.0) / 2.0;
                 if ui.add(egui::Button::new("Sacar del grupo").min_size(Vec2::new(w, alto))).clicked() {
@@ -360,7 +364,7 @@ impl StudioApp {
         let tx = self.file_tx.clone();
         let ctx = self.ctx.clone();
         let nombre = c.name.clone();
-        let pasos = self.p.song_bars() * STEPS_PER_BAR;
+        let pasos = self.p.song_bars() * spb();
         self.msg = format!("Congelando «{nombre}»…");
         std::thread::spawn(move || {
             let sr = 44_100f32;
@@ -431,5 +435,66 @@ impl StudioApp {
         }
         self.send();
         self.msg = "Canal descongelado: vuelve a sonar en vivo y puedes editarlo.".into();
+    }
+
+    // ============================ grupos plegados ============================
+
+    /// Posición (desde arriba de las pistas) y alto de cada fila de la playlist. Las pistas de un
+    /// grupo plegado quedan todas en la fila de la primera (alto 0 las demás): sus clips se ven juntos.
+    pub(super) fn filas_pl(&self) -> Vec<(f32, f32)> {
+        let n = self.p.tracks.len();
+        let mut v = Vec::with_capacity(n);
+        let mut y = 0.0;
+        // y de la primera pista visible de cada grupo plegado
+        let mut primera: Vec<(u32, f32)> = vec![];
+        for t in 0..n {
+            let g = self.p.pista(t).grupo;
+            let plegado = self.p.grupo(g).is_some_and(|g| g.plegado);
+            if plegado {
+                if let Some((_, y0)) = primera.iter().find(|(id, _)| *id == g) {
+                    v.push((*y0, 0.0));
+                    continue;
+                }
+                primera.push((g, y));
+            }
+            v.push((y, TH));
+            y += TH;
+        }
+        v
+    }
+
+    /// Alto total de las filas.
+    pub(super) fn alto_pl(filas: &[(f32, f32)]) -> f32 {
+        filas.iter().map(|f| f.1).sum()
+    }
+
+    /// Pista bajo una altura `dy` (desde arriba de las pistas).
+    pub(super) fn pista_en(filas: &[(f32, f32)], dy: f32) -> u32 {
+        let mut ult = 0;
+        for (t, (y, h)) in filas.iter().enumerate() {
+            if *h <= 0.0 {
+                continue;
+            }
+            ult = t;
+            if dy < y + h {
+                return t as u32;
+            }
+        }
+        ult as u32
+    }
+
+    /// Arriba de la fila de la pista `t` (desde arriba de las pistas).
+    pub(super) fn fila_y(&self, t: u32) -> f32 {
+        self.filas_pl().get(t as usize).map(|f| f.0).unwrap_or(t as f32 * TH)
+    }
+
+    /// Pliega o despliega un grupo.
+    pub(super) fn plegar_grupo(&mut self, id: u32) {
+        let n = self.p.pistas_del_grupo(id).len();
+        if let Some(g) = self.p.grupo_mut(id) {
+            g.plegado = !g.plegado;
+            self.msg = if g.plegado { format!("Grupo «{}» plegado: sus {n} pistas se ven en una fila", g.nombre) } else { format!("Grupo «{}» desplegado", g.nombre) };
+        }
+        self.cambios = true;
     }
 }

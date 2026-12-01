@@ -87,14 +87,26 @@
 - AudioStretch rápido (±1 semitono, ±10 % de velocidad), exportar el pasaje como WAV, guardarlo en «Mis sonidos» y buscar **sonidos similares** en tus carpetas.
 
 **Pistas y grabación**
-- **Grupos de pistas**: volumen, silencio y solo para todas las pistas del grupo.
+- **Reiniciar el Channel Rack**: vaciar los pasos y notas del patrón o dejarlo como nuevo.
+- **Channel Rack ordenable**: arrastra el asa (seis puntitos) para mover un canal; clic derecho (o mantener) en el nombre para duplicarlo con sus pasos y notas, duplicarlo vacío, subirlo o bajarlo.
+- **Grupos de pistas**: volumen, silencio y solo para todas las pistas del grupo; se pueden **plegar** para ver sus clips en una sola fila.
+- **Compases** 4/4, 3/4, 2/4, 5/4, 6/8, 7/8, 9/8 y 12/8: cambian la rejilla, la regla, el Channel Rack y el metrónomo.
 - **Congelar** un canal: su sonido queda como audio y deja de gastar procesador (se puede descongelar).
 - **Grabación multipista**: las pistas armadas graban a la vez, cada una desde su canal de la interfaz.
+
+**Separar y recrear una canción** (Herramientas › Separar y recrear una canción)
+- Separación con IA en la PC: la voz con **Mel-Band RoFormer** (el modelo de voz con mejor SDR de audio-separator) y los instrumentos con **Demucs** (htdemucs_ft en «Máxima», htdemucs en «Alta»); también «Rápida» (solo Demucs) y «Clásica» sin IA (la única en el teléfono). 2, 4 o 6 pistas.
+- Necesita Python y el paquete `audio-separator` (botón «Instalar» en la ventana); los modelos se bajan la primera vez a `%LOCALAPPDATA%\NoName Studio\modelos`.
+- **Recrear la canción**: el proyecto toma el tempo exacto y la tonalidad; cada pista queda en su propia pista de la Playlist, alineada al compás; y un patrón «Recreación» toca la batería, el bajo (también 808), los acordes y la melodía de la voz con los instrumentos del estudio. Botones para escuchar las separadas, la recreación o las dos.
 
 **Herramientas**
 - Afinador (guitarra, bajo o cromático), prueba de latencia automática y **mapeos MIDI** para mover volúmenes, paneos y filtros con tu controlador.
 - Grabar la automatización moviendo perillas mientras suena la canción.
 - Overdub o reemplazo al grabar MIDI y cuantizar lo grabado.
+- **Teclas inteligentes y acordes de la escala**: toca con el teclado de la PC (A–Ñ: notas de la escala; A–J y Q–U: los 7 acordes, sin y con séptima; Z / X: octava) o con los botones de la ventana, también en el teléfono. Disposición cerrada, abierta, con bajo o invertida, y «Sostener».
+- **Partitura**: las notas del Piano Roll en pentagrama (clave de sol y de fa, figuras y alteraciones).
+- **Paleta**: busca en tus carpetas los loops que combinan con el tono y el tempo del proyecto (los lee del nombre o los detecta escuchando) y los agrega ya ajustados.
+- **Vincular zoom**: el zoom de la Playlist y el del Piano Roll se mueven juntos.
 - **AutoMix**: equilibra volúmenes, paneos y cortes de graves según el papel de cada sonido (reglas de mezcla, sin inteligencia artificial).
 
 **Exportar**

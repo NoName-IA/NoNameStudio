@@ -62,10 +62,37 @@ impl StudioApp {
                 {
                     self.roll_fuerza_cel = !self.roll_fuerza_cel;
                 }
+                // dibujar o elegir notas, a la vista (antes estaba solo en el panel de herramientas)
+                let elegir = self.roll_modo == 1;
+                if boton_redondo(ui, if elegir { "ELEGIR" } else { "DIBUJAR" }, elegir, |p, c, col| {
+                    if elegir {
+                        // recuadro punteado
+                        let r = Rect::from_center_size(c, Vec2::new(13.0, 11.0));
+                        for (a, b) in [(r.left_top(), r.right_top()), (r.right_top(), r.right_bottom()), (r.right_bottom(), r.left_bottom()), (r.left_bottom(), r.left_top())] {
+                            for k in 0..3 {
+                                let t0 = k as f32 / 3.0;
+                                p.line_segment([a + (b - a) * t0, a + (b - a) * (t0 + 0.2)], Stroke::new(1.6, col));
+                            }
+                        }
+                    } else {
+                        // lápiz
+                        p.line_segment([c + Vec2::new(-5.0, 5.0), c + Vec2::new(4.0, -4.0)], Stroke::new(3.0, col));
+                        p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(-7.0, 7.0), c + Vec2::new(-6.5, 3.5), c + Vec2::new(-3.5, 6.5)], col, Stroke::NONE));
+                    }
+                })
+                .on_hover_text("Dibujar: tocar pone notas · Elegir: arrastra un recuadro para elegir varias")
+                .clicked()
+                {
+                    self.roll_modo = if elegir { 0 } else { 1 };
+                    if self.roll_modo == 0 {
+                        self.roll_sel.clear();
+                    }
+                }
                 // el centro: grabar, inicio, play, tempo y más
                 let ancho_centro = 5.0 * 58.0;
                 let libre = ui.available_width() - ancho_centro - 70.0;
-                ui.add_space((libre / 2.0 - 54.0).max(4.0));
+                // la barra de la izquierda (teclado, fuerza y dibujar) se descuenta para que el centro quede centrado
+                ui.add_space((libre / 2.0 - 84.0).max(4.0));
                 let grabando = self.rec_track.is_some() || self.midi_rec;
                 if boton_redondo(ui, "GRABAR", grabando, |p, c, _| { p.circle_filled(c, 5.5, RED); }).on_hover_text("Grabar lo que toques en el teclado").clicked() {
                     self.midi_rec = !self.midi_rec;
@@ -179,14 +206,18 @@ impl StudioApp {
             if x < banda.left() + KW - 2.0 || x > banda.right() {
                 continue;
             }
-            if s % 16 == 0 {
+            if s % spb() == 0 {
                 painter.vline(x, (banda.bottom() - 9.0)..=banda.bottom(), Stroke::new(1.5, Color32::from_gray(170)));
                 // número del compás en un circulito
                 let c = Pos2::new(x, banda.top() + 9.0);
                 painter.circle_filled(c, 8.0, Color32::from_gray(232));
-                painter.text(c, Align2::CENTER_CENTER, format!("{}", s / 16 + 1), FontId::proportional(9.5), Color32::from_gray(20));
-            } else if s % 4 == 0 {
+                painter.text(c, Align2::CENTER_CENTER, format!("{}", s / spb() + 1), FontId::proportional(9.5), Color32::from_gray(20));
+            } else if s % spt() == 0 {
                 painter.vline(x, (banda.bottom() - 6.0)..=banda.bottom(), Stroke::new(1.0, Color32::from_gray(110)));
+                // con espacio, el número de cada tiempo (1.2, 1.3…)
+                if cw * spt() as f32 >= 46.0 {
+                    painter.text(Pos2::new(x + 3.0, banda.top() + 9.0), Align2::LEFT_CENTER, format!("{}.{}", s / spb() + 1, (s % spb()) / spt() + 1), FontId::proportional(9.5), Color32::from_gray(140));
+                }
             }
         }
         if let Some(ls) = self.local_step() {

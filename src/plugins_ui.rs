@@ -27,6 +27,12 @@ pub(super) enum Win {
     Latencia,
     MidiMap,
     AutoMix,
+    /// teclas inteligentes y Smart Chords
+    Teclas,
+    /// loops que combinan con el proyecto
+    Paleta,
+    /// separar y recrear una canción
+    Separador,
 }
 
 pub(super) struct TakeView {
@@ -154,6 +160,22 @@ impl StudioApp {
                 self.open_win(Win::Settings);
                 return;
             }
+            "separador" => {
+                self.abrir_separador(None);
+                if let Ok(a) = std::env::var("NN_SEP_ARCHIVO") {
+                    self.separador.archivo = Some(PathBuf::from(a));
+                    self.separador.calidad = std::env::var("NN_SEP_CALIDAD").ok().and_then(|c| c.parse().ok()).unwrap_or(3);
+                    self.separador.pistas = std::env::var("NN_SEP_PISTAS").ok().and_then(|c| c.parse().ok()).unwrap_or(4);
+                    self.separador.ia.store(1, Ordering::Relaxed);
+                    self.separador.revisado = true;
+                    self.separador_empezar();
+                }
+                return;
+            }
+            "paleta" => {
+                self.open_win(Win::Paleta);
+                return;
+            }
             "teclas" => {
                 self.ajuste_sec = 8;
                 self.open_win(Win::Settings);
@@ -176,6 +198,17 @@ impl StudioApp {
             }
             // capturas de lo agregado después: menú «+ Añadir pista», pista de guitarra con su
             // amplificador, herramientas y una pista en un grupo
+            // el segundo patrón con su primer canal con notas (para ver el Piano Roll con notas)
+            "pat2" => {
+                if let Some(p) = self.p.patterns.get(1).cloned() {
+                    self.select_pat(p.id);
+                    if let Some(ch) = p.notes.iter().filter(|(_, v)| !v.is_empty()).map(|(c, _)| *c).min() {
+                        self.sel_ch = ch;
+                    }
+                    self.roll_center = true;
+                }
+                return;
+            }
             "pista_nueva" => {
                 self.menu_pista_nueva = Some((Pos2::new(20.0, 120.0), 0));
                 return;
@@ -198,6 +231,10 @@ impl StudioApp {
             }
             "automix" => {
                 self.open_win(Win::AutoMix);
+                return;
+            }
+            "teclas_int" => {
+                self.open_win(Win::Teclas);
                 return;
             }
             // pruebas de las herramientas sobre el último clip de audio
@@ -276,7 +313,7 @@ impl StudioApp {
             modo @ ("copiar_destino" | "pegar_destino") => {
                 let v: Vec<(Kind, usize)> = (0..self.p.playlist.len()).filter(|&i| (4..6).contains(&self.p.playlist[i].bar)).map(|i| (Kind::Pat, i)).collect();
                 self.copiar_clips(&v);
-                self.pl_destino = Some((2, 2 * STEPS_PER_BAR));
+                self.pl_destino = Some((2, 2 * spb()));
                 if modo == "pegar_destino" {
                     self.pegar_atajo();
                     self.pegar_atajo();
@@ -394,6 +431,63 @@ impl StudioApp {
                 self.view = View::Roll;
                 return;
             }
+            "rack_orden" => {
+                if let Some(id) = self.p.channels.iter().find(|c| c.inst == Inst::Kick).map(|c| c.id) {
+                    self.rack_duplicar(id, true);
+                }
+                if let Some(id) = self.p.channels.last().map(|c| c.id) {
+                    for _ in 0..self.p.channels.len() {
+                        self.rack_mover(id, -1);
+                    }
+                }
+                return;
+            }
+            "rack_arrastre" => {
+                if let Some(id) = self.p.channels.iter().find(|c| c.inst == Inst::Kick).map(|c| c.id) {
+                    self.rack_prueba(id, 128.0);
+                }
+                return;
+            }
+            "rack_vaciar" => {
+                self.rack_reiniciar(false);
+                return;
+            }
+            "rack_nuevo" => {
+                self.rack_reiniciar(true);
+                return;
+            }
+            "compas34" => {
+                self.p.cambiar_compas(3, 4);
+                self.send();
+                return;
+            }
+            "compas68" => {
+                self.p.cambiar_compas(6, 8);
+                self.send();
+                return;
+            }
+            "partitura" => {
+                self.view = View::Roll;
+                self.ver_vista = true;
+                self.roll_partitura = true;
+                // el patrón con más notas y su canal
+                if let Some((pid, ch)) = self.p.patterns.iter().flat_map(|p| p.notes.iter().map(move |(ch, n)| (p.id, *ch, n.len()))).max_by_key(|x| x.2).map(|x| (x.0, x.1)) {
+                    self.sel_pat = pid;
+                    self.sel_ch = ch;
+                }
+                return;
+            }
+            "plegar" => {
+                if let Some(g) = self.p.grupos.last().map(|g| g.id) {
+                    self.plegar_grupo(g);
+                }
+                return;
+            }
+            "zoom_vinculado" => {
+                self.settings.zoom_vinculado = true;
+                self.pl_bw = 140.0;
+                return;
+            }
             _ => {}
         }
         let synth = self.p.channels.iter().find(|c| c.inst == Inst::Synth).map(|c| c.id);
@@ -484,6 +578,9 @@ impl StudioApp {
             Win::Latencia => "Prueba de latencia".into(),
             Win::MidiMap => "Mapeos MIDI".into(),
             Win::AutoMix => "AutoMix".into(),
+            Win::Teclas => "Teclas inteligentes".into(),
+            Win::Paleta => "Paleta: loops que combinan".into(),
+            Win::Separador => "Separar y recrear una canción".into(),
         }
     }
 
@@ -546,6 +643,9 @@ impl StudioApp {
                     Win::Latencia => self.latencia_window(ui),
                     Win::MidiMap => self.midimap_window(ui),
                     Win::AutoMix => self.automix_window(ui),
+                    Win::Teclas => self.teclas_window(ui),
+                    Win::Paleta => self.paleta_window(ui),
+                    Win::Separador => self.separador_window(ui),
                     Win::Micro => {
                         ui.label("El micrófono ahora está en el panel de abajo.");
                     }

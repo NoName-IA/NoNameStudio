@@ -116,6 +116,8 @@ pub(super) struct Settings {
     pub midi_overdub: bool,
     /// perillas del controlador MIDI asignadas: (número de CC, destino)
     pub midi_map: Vec<(u8, AutoTarget)>,
+    /// el zoom de la Playlist y el del Piano Roll se mueven juntos
+    pub zoom_vinculado: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -174,6 +176,7 @@ impl Default for Settings {
             auto_grabar: false,
             midi_overdub: true,
             midi_map: vec![],
+            zoom_vinculado: false,
         }
     }
 }
@@ -251,6 +254,10 @@ pub(super) enum FileMsg {
     Congelado(u32, Result<(String, Buf, u32), String>),
     /// AutoMix: (canal, sonoridad, balance) de cada canal que suena
     AutoMix(Vec<(u32, f32, [f32; 3])>),
+    /// loops analizados para la Paleta
+    Paleta(Vec<super::paleta_ui::ItemPaleta>),
+    /// canción separada (y recreada)
+    Separado(Result<super::separador_ui::Separado, String>),
 }
 
 pub(super) type MasterRes = Result<(f32, f32, [Band; 6], CompP), String>;
@@ -471,6 +478,8 @@ impl StudioApp {
                 FileMsg::Herramienta(id, titulo, r) => self.herramienta_lista(id, titulo, r),
                 FileMsg::Congelado(ch, r) => self.congelado_listo(ch, r),
                 FileMsg::AutoMix(m) => self.automix_listo(m),
+                FileMsg::Paleta(v) => self.paleta_lista(v),
+                FileMsg::Separado(r) => self.separado_listo(r),
                 FileMsg::Armonia(id, que, r) => match r {
                     Ok((name, b)) => {
                         let b = Arc::new(b);
@@ -975,16 +984,16 @@ impl StudioApp {
     /// (paso, pista) bajo una posición de pantalla de la playlist.
     pub(super) fn pl_cell(&self, p: Pos2) -> (u32, u32) {
         let org = self.pl_org;
-        let step = (((p.x - org.x) / self.pl_bw * STEPS_PER_BAR as f32).max(0.0)) as u32;
+        let step = (((p.x - org.x) / self.pl_bw * spb() as f32).max(0.0)) as u32;
         let step = step / self.snap_steps.max(1) * self.snap_steps.max(1);
-        let tr = (((p.y - org.y) / TH).floor().max(0.0) as u32).min(self.p.tracks.len().saturating_sub(1) as u32);
+        let tr = Self::pista_en(&self.filas_pl(), p.y - org.y).min(self.p.tracks.len().saturating_sub(1) as u32);
         (step, tr)
     }
 
     /// Primera pista sin clips entre [start, start+len).
     pub(super) fn free_track(&self, start: u32, len: u32) -> u32 {
         for t in 0..64u32 {
-            let busy = self.p.playlist.iter().any(|c| c.track == t && self.p.pattern(c.pat).is_some_and(|p| c.inicio() < start + len && c.inicio() + p.bars * 16 > start))
+            let busy = self.p.playlist.iter().any(|c| c.track == t && self.p.pattern(c.pat).is_some_and(|p| c.inicio() < start + len && c.inicio() + p.len_steps() > start))
                 || self.p.audio_clips.iter().any(|c| c.track == t && c.start < start + len && c.start + c.len > start)
                 || self.p.autos.iter().any(|c| c.track == t && c.start < start + len && c.start + c.len > start);
             if !busy {
@@ -1057,7 +1066,7 @@ impl StudioApp {
         ui.add_space(4.0);
         if ui.add(egui::Button::new("Empezar donde está el cabezal").min_size(Vec2::new(ui.available_width(), alto))).clicked() {
             let largo = b - a;
-            a = self.play_from / STEPS_PER_BAR;
+            a = self.play_from / spb();
             b = a + largo.max(1);
             cambio = true;
         }
@@ -1083,7 +1092,7 @@ impl StudioApp {
             ui.add_space(6.0);
             ui.label(RichText::new("Playlist").strong());
             ui.label(RichText::new("REJILLA").small().color(DIM));
-            let names = [(16u32, "Compás"), (4, "Tiempo"), (1, "1/16")];
+            let names = [(spb(), "Compás"), (spt(), "Tiempo"), (1, "1/16")];
             let cur = names.iter().find(|n| n.0 == self.snap_steps).map(|n| n.1).unwrap_or("…");
             egui::ComboBox::from_id_salt("snap").width(70.0).selected_text(cur).show_ui(ui, |ui| {
                 for (v, n) in names {
@@ -1098,7 +1107,7 @@ impl StudioApp {
                 self.p.loop_on = lp;
                 if lp && self.p.loop_b <= self.p.loop_a {
                     // sin región marcada: un bucle de 4 compases desde el cabezal
-                    let a = self.play_from / STEPS_PER_BAR;
+                    let a = self.play_from / spb();
                     self.p.loop_a = a;
                     self.p.loop_b = a + 4;
                 }
@@ -1132,6 +1141,7 @@ impl StudioApp {
             if ui.button("Acercar").on_hover_text("Ver los compases más anchos (Ctrl + rueda)").clicked() {
                 self.pl_bw = (self.pl_bw * 1.3).min(240.0);
             }
+            self.boton_vincular_zoom(ui);
             if ui.button("Importar audio…").clicked() {
                 // en el teléfono se abre el selector de archivos del teléfono; en la PC, el de Windows
                 if self.plat.mobile {
@@ -1166,7 +1176,7 @@ impl StudioApp {
         if let Some(a) = self.pl_rango {
             if ui.input(|i| i.pointer.primary_down()) {
                 if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
-                    let b = (((pp.y - org.y) / TH).floor().max(0.0) as u32).min(ntr.saturating_sub(1) as u32);
+                    let b = Self::pista_en(&self.filas_pl(), pp.y - org.y).min(ntr.saturating_sub(1) as u32);
                     self.elegir_rango(a, b);
                 }
             } else {
@@ -1178,8 +1188,13 @@ impl StudioApp {
             }
         }
         let elegidas = self.pistas_elegidas();
+        let filas = self.filas_pl();
+        let mut plegar: Option<u32> = None;
         for t in 0..ntr {
-            let y0 = org.y + t as f32 * TH;
+            if filas[t].1 <= 0.0 {
+                continue;
+            }
+            let y0 = org.y + filas[t].0;
             let hr = Rect::from_min_size(Pos2::new(hx, y0), Vec2::new(tn, TH));
             if !clip.intersects(hr) {
                 continue;
@@ -1240,7 +1255,26 @@ impl StudioApp {
                 // pista en un grupo: franja del color del grupo y su nombre chiquito abajo
                 let gc = c32(g.color);
                 hp.rect_filled(Rect::from_min_size(hr.min + Vec2::new(3.0, 0.0), Vec2::new(3.0, TH)), 0, if suena { gc } else { gc.gamma_multiply(0.4) });
-                hp.text(Pos2::new(hr.left() + 30.0, y0 + 33.0), Align2::LEFT_CENTER, &g.nombre, FontId::proportional(9.5), gc);
+                // triángulo + nombre del grupo: tocarlo pliega o despliega el grupo
+                let n = self.p.pistas_del_grupo(g.id).len();
+                let txt = if g.plegado { format!("{}  ·  {n} pistas", g.nombre) } else { g.nombre.clone() };
+                let ancho_txt = ui.painter().layout_no_wrap(txt.clone(), FontId::proportional(if g.plegado { 11.0 } else { 9.5 }), gc).size().x;
+                let gr = Rect::from_min_size(Pos2::new(hr.left() + 26.0, y0 + 26.0), Vec2::new((ancho_txt + 20.0).min(tn - 120.0), 15.0));
+                let gresp = ui.interact(gr, ui.id().with(("grupo_plegar", t)), Sense::click());
+                if gresp.hovered() {
+                    hp.rect_filled(gr, 4, Color32::from_gray(40));
+                }
+                let c = Pos2::new(gr.left() + 6.0, gr.center().y);
+                let tri = if g.plegado {
+                    vec![c + Vec2::new(-2.0, -3.5), c + Vec2::new(2.5, 0.0), c + Vec2::new(-2.0, 3.5)]
+                } else {
+                    vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(3.5, -2.0), c + Vec2::new(0.0, 2.5)]
+                };
+                hp.add(egui::Shape::convex_polygon(tri, gc, Stroke::NONE));
+                hp.with_clip_rect(gr.intersect(clip)).text(Pos2::new(gr.left() + 14.0, gr.center().y), Align2::LEFT_CENTER, &txt, FontId::proportional(if g.plegado { 11.0 } else { 9.5 }), gc);
+                if gresp.on_hover_text(if g.plegado { "Desplegar el grupo" } else { "Plegar el grupo: sus pistas se ven en una sola fila" }).clicked() {
+                    plegar = Some(g.id);
+                }
             }
             if v > 0.0 {
                 hp.rect_stroke(hr.shrink(0.5), 0, Stroke::new(1.0, Color32::from_white_alpha((190.0 * v) as u8)), StrokeKind::Inside);
@@ -1352,6 +1386,9 @@ impl StudioApp {
             let pt = if pan.abs() < 0.01 { "al centro".to_string() } else if pan < 0.0 { format!("{:.0} % izquierda", -pan * 100.0) } else { format!("{:.0} % derecha", pan * 100.0) };
             presp.on_hover_text(format!("Paneo: {pt} · doble clic: al centro"));
         }
+        if let Some(g) = plegar {
+            self.plegar_grupo(g);
+        }
         // esquina de arriba: «+ Añadir pista»
         let esq = Rect::from_min_size(Pos2::new(hx, clip.top().max(rect.top())), Vec2::new(tn, rul));
         hp_esq.rect_filled(esq, 0, Color32::from_gray(19));
@@ -1377,7 +1414,9 @@ impl StudioApp {
         // cabeceras de pista más angostas en el teléfono
         let (tn, rul) = (if self.plat.mobile { 168.0 } else { 236.0 }, RUL_NUM + RUL_CAB);
         let ntr = self.p.tracks.len();
-        let size = Vec2::new(tn + bars as f32 * bw, rul + ntr as f32 * TH);
+        let filas = self.filas_pl();
+        let fy = |t: u32| filas.get(t as usize).map(|f| f.0).unwrap_or(t as f32 * TH);
+        let size = Vec2::new(tn + bars as f32 * bw, rul + Self::alto_pl(&filas));
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let org = rect.min + Vec2::new(tn, rul);
@@ -1404,9 +1443,12 @@ impl StudioApp {
         self.pl_org = org;
         self.pl_rect = Some(ui.clip_rect().intersect(rect));
         self.tut_mark("playlist", ui.clip_rect().intersect(rect));
-        let spx = bw / STEPS_PER_BAR as f32;
+        let spx = bw / spb() as f32;
         for t in 0..ntr {
-            let r = Rect::from_min_size(Pos2::new(org.x, org.y + t as f32 * TH), Vec2::new(bars as f32 * bw, TH));
+            if filas[t].1 <= 0.0 {
+                continue;
+            }
+            let r = Rect::from_min_size(Pos2::new(org.x, org.y + filas[t].0), Vec2::new(bars as f32 * bw, TH));
             painter.rect_filled(r, 0, if t % 2 == 0 { Color32::from_gray(31) } else { Color32::from_gray(27) });
             painter.hline(rect.left()..=rect.right(), r.bottom() - 0.5, Stroke::new(1.0, Color32::from_gray(20)));
         }
@@ -1421,15 +1463,16 @@ impl StudioApp {
             let x = org.x + b as f32 * bw;
             // líneas de cada tiempo, como las marquitas de la franja del cabezal (si caben)
             if b < bars && bw >= 32.0 {
-                for k in 1..4 {
-                    painter.vline(x + k as f32 * bw / 4.0, org.y..=rect.bottom(), Stroke::new(1.0, Color32::from_black_alpha(55)));
+                let tiempos = spb() / spt();
+                for k in 1..tiempos {
+                    painter.vline(x + k as f32 * bw / tiempos as f32, org.y..=rect.bottom(), Stroke::new(1.0, Color32::from_black_alpha(55)));
                 }
             }
             painter.vline(x, org.y..=rect.bottom(), Stroke::new(1.0, if b % 4 == 0 { Color32::from_gray(17) } else { Color32::from_gray(23) }));
         }
         // clips de patrón
-        let pat_rect = |cl: &Clip, p: &Pattern| Rect::from_min_size(Pos2::new(org.x + cl.inicio() as f32 * spx + 1.0, org.y + cl.track as f32 * TH + 2.0), Vec2::new(p.bars as f32 * bw - 2.0, TH - 4.0));
-        let step_rect = |track: u32, start: u32, len: u32| Rect::from_min_size(Pos2::new(org.x + start as f32 * spx + 1.0, org.y + track as f32 * TH + 2.0), Vec2::new((len as f32 * spx - 2.0).max(4.0), TH - 4.0));
+        let pat_rect = |cl: &Clip, p: &Pattern| Rect::from_min_size(Pos2::new(org.x + cl.inicio() as f32 * spx + 1.0, org.y + fy(cl.track) + 2.0), Vec2::new(p.bars as f32 * bw - 2.0, TH - 4.0));
+        let step_rect = |track: u32, start: u32, len: u32| Rect::from_min_size(Pos2::new(org.x + start as f32 * spx + 1.0, org.y + fy(track) + 2.0), Vec2::new((len as f32 * spx - 2.0).max(4.0), TH - 4.0));
         // posición animada de un clip: se desliza en 0,12 s hacia su lugar (relativa al lienzo, así
         // desplazar la vista no la anima)
         let ctx_a = ui.ctx().clone();
@@ -1477,8 +1520,8 @@ impl StudioApp {
         });
         let libre_de = |t0: u32, s0: u32, t1: u32, s1: u32| -> Vec2 {
             let x = (s0 as f32 * spx + mov.x).max(0.0);
-            let y = (t0 as f32 * TH + mov.y).clamp(0.0, (ntr.max(1) - 1) as f32 * TH);
-            Vec2::new(x - s1 as f32 * spx, y - t1 as f32 * TH)
+            let y = (fy(t0) + mov.y).clamp(0.0, (Self::alto_pl(&filas) - TH).max(0.0));
+            Vec2::new(x - s1 as f32 * spx, y - fy(t1))
         };
         let libres: Vec<((Kind, u32), Vec2)> = match &self.pl_drag {
             Some(PlDrag::Pat { idx, orig, .. }) => self.p.playlist.get(*idx).map(|c| vec![((Kind::Pat, *idx as u32), libre_de(orig.track, orig.inicio(), c.track, c.inicio()))]).unwrap_or_default(),
@@ -1607,7 +1650,7 @@ impl StudioApp {
             let sr_mic = tr.r.sr.max(1) as f32;
             let salto = tr.precuenta_s + self.settings.latency_ms / 1000.0 + tr.r.retraso as f32 / sr_mic;
             let w = if tr.looped { tr.region.map(|r| (r.1 - r.0) as f32).unwrap_or(16.0) } else { (now as f32 - s0).max(0.5) };
-            let r = Rect::from_min_size(Pos2::new(org.x + s0 * spx, org.y + track as f32 * TH + 2.0), Vec2::new(w * spx, TH - 4.0));
+            let r = Rect::from_min_size(Pos2::new(org.x + s0 * spx, org.y + fy(track) + 2.0), Vec2::new(w * spx, TH - 4.0));
             painter.rect(r, 4, Color32::from_gray(28), Stroke::new(1.5, RED), StrokeKind::Inside);
             // forma de onda en vivo: en bucle se ve la vuelta actual
             let px_s = spx / self.p.step_secs() as f32;
@@ -1673,7 +1716,7 @@ impl StudioApp {
         let volviendo = self.cab_anim[0].is_some() && !self.pl_scrub;
         if self.song_mode && (self.playing() || volviendo) {
             let pasos_vista = if self.playing() && !volviendo { self.pos_suave() as f32 } else { self.cab_ult[0] };
-            let x = org.x + pasos_vista / 16.0 * bw;
+            let x = org.x + pasos_vista / spb() as f32 * bw;
             // la vista sigue a la canción como una cinta: cuando el cabezal pasa el tercio de lo visible,
             // se queda ahí y la playlist corre debajo un poquito en cada cuadro (sin saltos, suave también
             // en el teléfono). Si el cabezal queda fuera de la vista (por ejemplo al volver al inicio de un
@@ -1741,8 +1784,9 @@ impl StudioApp {
                 painter.vline(x, (regla.bottom() - 8.0)..=regla.bottom(), Stroke::new(1.0, Color32::from_gray(76)));
                 painter.text(Pos2::new(x + 4.0, regla.center().y - 1.0), Align2::LEFT_CENTER, format!("{}", b + 1), FontId::proportional(12.0), if b < song { Color32::WHITE } else { Color32::from_gray(64) });
                 // en la franja: una marquita por tiempo
-                for k in 0..4 {
-                    let xt = x + k as f32 * bw / 4.0;
+                let tiempos = spb() / spt();
+                for k in 0..tiempos {
+                    let xt = x + k as f32 * bw / tiempos as f32;
                     let alto = if k == 0 { 7.0 } else { 3.5 };
                     painter.vline(xt, (franja.bottom() - alto)..=franja.bottom(), Stroke::new(1.0, Color32::from_gray(if k == 0 { 70 } else { 50 })));
                 }
@@ -2042,7 +2086,8 @@ impl StudioApp {
                     }
                 }
                 if v.is_empty() && caja.width() > 4.0 && caja.height() > 4.0 {
-                    let fila = |y: f32| (((y - org.y) / TH).floor().max(0.0) as u32).min(ntr.saturating_sub(1) as u32);
+                    let filas = self.filas_pl();
+                    let fila = |y: f32| Self::pista_en(&filas, y - org.y).min(ntr.saturating_sub(1) as u32);
                     self.elegir_rango(fila(caja.top()), fila(caja.bottom()));
                 } else if !v.is_empty() {
                     self.elegir_clips(&v);
@@ -2631,7 +2676,7 @@ impl StudioApp {
                         ui.separator();
                         // ---- edición
                         titulo(ui, "EDITAR");
-                        if step > c.start && step < c.start + c.len && item(ui, &format!("Cortar aquí (compás {}.{})", step / 16 + 1, (step % 16) / 4 + 1)) {
+                        if step > c.start && step < c.start + c.len && item(ui, &format!("Cortar aquí (compás {}.{})", step / spb() + 1, (step % spb()) / spt() + 1)) {
                             self.split_clip(id, step);
                             close = true;
                         }
@@ -3082,7 +3127,7 @@ impl StudioApp {
                 .unwrap_or(0.5)
             }
         };
-        let len = (self.p.song_bars().max(4) * STEPS_PER_BAR).min(64 * 16);
+        let len = (self.p.song_bars().max(4) * spb()).min(64 * spb());
         let track = self.free_track(0, len);
         self.ensure_tracks(track + 1);
         let id = self.p.new_id();
@@ -3111,12 +3156,12 @@ impl StudioApp {
         let target_name = a.target.channel().and_then(|c| self.p.channel(c)).map(|c| c.name.clone()).unwrap_or_else(|| "Master".into());
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{target_name} · {}", self.auto_label(a.target))).strong());
-            ui.label(RichText::new(format!("compases {} – {}", a.start / 16 + 1, (a.start + a.len) as f32 / 16.0 + 1.0)).small().color(DIM));
+            ui.label(RichText::new(format!("compases {} – {}", a.start / spb() + 1, (a.start + a.len) as f32 / spb() as f32 + 1.0)).small().color(DIM));
         });
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(560.0, 200.0), Sense::click_and_drag());
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 4, Color32::from_gray(19));
-        let bars = (a.len as f32 / 16.0).max(0.25);
+        let bars = (a.len as f32 / spb() as f32).max(0.25);
         let mut b = 0.0;
         while b <= bars {
             let x = rect.left() + b / bars * rect.width();
@@ -3228,22 +3273,22 @@ impl StudioApp {
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("INICIO").small().color(DIM));
-            let mut s = a.start as f32 / 16.0 + 1.0;
+            let mut s = a.start as f32 / spb() as f32 + 1.0;
             let r = ui.add(egui::DragValue::new(&mut s).range(1.0..=999.0).speed(0.05).max_decimals(2).prefix("compás "));
             self.track(&r);
             if r.changed() {
                 if let Some(c) = self.p.autos.iter_mut().find(|c| c.id == id) {
-                    c.start = (((s - 1.0) * 16.0).round().max(0.0)) as u32;
+                    c.start = (((s - 1.0) * spb() as f32).round().max(0.0)) as u32;
                 }
                 self.send();
             }
             ui.label(RichText::new("LARGO").small().color(DIM));
-            let mut l = a.len as f32 / 16.0;
+            let mut l = a.len as f32 / spb() as f32;
             let r = ui.add(egui::DragValue::new(&mut l).range(0.25..=256.0).speed(0.05).max_decimals(2).suffix(" compases"));
             self.track(&r);
             if r.changed() {
                 if let Some(c) = self.p.autos.iter_mut().find(|c| c.id == id) {
-                    c.len = ((l * 16.0).round() as u32).max(1);
+                    c.len = ((l * spb() as f32).round() as u32).max(1);
                 }
                 self.send();
             }
@@ -3566,7 +3611,7 @@ impl StudioApp {
                 id
             }
         };
-        let region = (self.p.loop_b > self.p.loop_a && (self.p.loop_on || self.p.punch)).then(|| (self.p.loop_a * 16, self.p.loop_b * 16));
+        let region = (self.p.loop_b > self.p.loop_a && (self.p.loop_on || self.p.punch)).then(|| (self.p.loop_a * spb(), self.p.loop_b * spb()));
         let looped = self.p.loop_on && region.is_some();
         let from = match region {
             Some((a, _)) if looped => a,
@@ -3592,17 +3637,17 @@ impl StudioApp {
                 }
                 self.song_mode = true;
                 // precuenta: compases de metrónomo antes de que arranque (no en bucle)
-                let precuenta = if looped { 0 } else { self.settings.precuenta.min(2) as u32 * STEPS_PER_BAR };
+                let precuenta = if looped { 0 } else { self.settings.precuenta.min(2) as u32 * spb() };
                 if precuenta > 0 {
                     self.cmd(Cmd::Precuenta(precuenta));
                 }
                 self.play(from);
                 let precuenta_s = precuenta as f32 * self.p.step_secs() as f32;
                 if precuenta > 0 {
-                    self.msg = format!("Precuenta de {} compás(es)…", precuenta / STEPS_PER_BAR);
+                    self.msg = format!("Precuenta de {} compás(es)…", precuenta / spb());
                 }
                 // carril libre desde donde empieza hasta el final de la canción
-                let fin = (self.p.song_bars() * STEPS_PER_BAR).max(from + 64);
+                let fin = (self.p.song_bars() * spb()).max(from + 64);
                 let track = self.p.audio_clips.iter().find(|c| c.ch == ch && c.start >= from).map(|c| c.track).unwrap_or_else(|| self.free_track(from, fin - from));
                 self.ensure_tracks(track + 1);
                 self.rec_track = Some(TrackRec { r, ch, from, region, looped, started: Instant::now(), track, precuenta_s });
@@ -3818,7 +3863,7 @@ impl StudioApp {
         }
     }
 
-    fn midi_record_note(&mut self, ch: u32, m: u8, start: f64, v: f32) {
+    pub(super) fn midi_record_note(&mut self, ch: u32, m: u8, start: f64, v: f32) {
         let Some(c) = self.p.channel(ch).cloned() else { return };
         let len_steps = self.cur_pat().len_steps() as f64;
         let end = self.local_step().unwrap_or(start);
@@ -4008,11 +4053,12 @@ impl StudioApp {
                     let seventh = self.tool == 4 || self.tool == 1;
                     edit(self, &|ns, n, p| {
                         ns.clear();
-                        let bars = n / 16;
+                        let cb = spb();
+                        let bars = n / cb;
                         for b in 0..bars {
                             let deg = degs[(b % 4) as usize];
                             for m in templates::diatonic_chord(p, deg, 48, seventh) {
-                                ns.push(Note { s: b * 16, l: 16, m, v: 0.75, o: 0.0 });
+                                ns.push(Note { s: b * cb, l: cb, m, v: 0.75, o: 0.0 });
                             }
                         }
                     });

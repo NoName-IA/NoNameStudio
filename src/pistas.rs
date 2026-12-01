@@ -545,7 +545,7 @@ impl StudioApp {
         }
         let mut cerrar = false;
         let mut aceptar = false;
-        let pos = self.pl_rect.map(|r| Pos2::new(r.left() + 30.0, self.pl_org.y + t as f32 * TH + 6.0)).unwrap_or(Pos2::new(200.0, 200.0));
+        let pos = self.pl_rect.map(|r| Pos2::new(r.left() + 30.0, self.pl_org.y + self.fila_y(t as u32) + 6.0)).unwrap_or(Pos2::new(200.0, 200.0));
         egui::Area::new(egui::Id::new("renombrar_pista")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             Frame::new().fill(Color32::from_gray(30)).stroke(Stroke::new(1.0, Color32::from_gray(90))).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.label(RichText::new(format!("Nombre de la pista {}", t + 1)).small().color(DIM));

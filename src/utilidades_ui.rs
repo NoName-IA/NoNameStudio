@@ -90,6 +90,18 @@ impl StudioApp {
             ui.close();
             self.open_win(Win::MidiMap);
         }
+        if ui.button("Teclas inteligentes…").on_hover_text("Toca notas de la escala y acordes con el teclado de la PC o con botones (Smart Chords)").clicked() {
+            ui.close();
+            self.open_win(Win::Teclas);
+        }
+        if ui.button("Separar y recrear una canción…").on_hover_text("Separa la voz, la batería, el bajo y lo demás con IA, y recrea la canción en el proyecto").clicked() {
+            ui.close();
+            self.abrir_separador(None);
+        }
+        if ui.button("Paleta…").on_hover_text("Loops de tus carpetas que combinan con el tono y el tempo del proyecto").clicked() {
+            ui.close();
+            self.open_win(Win::Paleta);
+        }
         if ui.button("AutoMix…").on_hover_text("Equilibra los volúmenes, paneos y cortes de graves de la mezcla").clicked() {
             ui.close();
             self.open_win(Win::AutoMix);

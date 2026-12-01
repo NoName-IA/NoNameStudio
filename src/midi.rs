@@ -1,5 +1,5 @@
 //! MIDI: lectura y escritura de archivos .mid (SMF 0/1) y entrada de teclados MIDI.
-use crate::project::{Inst, Note, Pattern, Project, STEPS_PER_BAR};
+use crate::project::{Inst, Note, Pattern, Project, spb};
 
 /// Nota leída de un archivo: inicio y duración en pasos (semicorcheas) con fracción.
 #[derive(Clone, Copy, Debug)]
@@ -170,7 +170,7 @@ pub fn import(p: &mut Project, mf: &MidiFile, name: &str, default_inst: Inst) ->
         return Err("El archivo MIDI no tiene notas.".into());
     }
     let last = mf.tracks.iter().flat_map(|t| t.notes.iter()).map(|n| n.start + n.len).fold(0.0, f64::max);
-    let bars = ((last / STEPS_PER_BAR as f64).ceil() as u32).clamp(1, 64);
+    let bars = ((last / spb() as f64).ceil() as u32).clamp(1, 64);
     let pid = p.new_id();
     let color = crate::project::PALETTE[p.patterns.len() % crate::project::PALETTE.len()];
     let mut pat = Pattern { id: pid, name: name.chars().take(40).collect(), bars, color, steps: Default::default(), notes: Default::default(), audio: Default::default() };

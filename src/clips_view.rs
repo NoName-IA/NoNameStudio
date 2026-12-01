@@ -56,7 +56,7 @@ impl StudioApp {
     /// Pista, inicio y largo (en pasos) de un clip.
     pub(super) fn lugar_de_clip(&self, kind: Kind, idx: usize) -> Option<(u32, u32, u32)> {
         match kind {
-            Kind::Pat => self.p.playlist.get(idx).map(|c| (c.track, c.inicio(), self.p.pattern(c.pat).map(|p| p.bars).unwrap_or(1) * STEPS_PER_BAR)),
+            Kind::Pat => self.p.playlist.get(idx).map(|c| (c.track, c.inicio(), self.p.pattern(c.pat).map(|p| p.bars).unwrap_or(1) * spb())),
             Kind::Audio => self.p.audio_clips.get(idx).map(|c| (c.track, c.start, c.len)),
             Kind::Auto => self.p.autos.get(idx).map(|c| (c.track, c.start, c.len)),
         }
@@ -119,7 +119,7 @@ impl StudioApp {
                     self.hist.pop();
                     return;
                 }
-                self.p.playlist.push(Clip { track, bar: step / STEPS_PER_BAR, pat, off: step % STEPS_PER_BAR });
+                self.p.playlist.push(Clip { track, bar: step / spb(), pat, off: step % spb() });
             }
             ClipCopia::Audio(a) => {
                 let id = self.p.new_id();
@@ -142,7 +142,7 @@ impl StudioApp {
         match kind {
             Kind::Pat => {
                 if let Some(c) = self.p.playlist.get(idx).copied() {
-                    self.p.playlist.push(Clip { bar: c.bar + len / STEPS_PER_BAR, ..c });
+                    self.p.playlist.push(Clip { bar: c.bar + len / spb(), ..c });
                 }
             }
             Kind::Audio => {
@@ -297,7 +297,7 @@ impl StudioApp {
                                     if boton(ui, &format!("Poner «{}» aquí", self.cur_pat().name)) {
                                         self.snap();
                                         let pat = self.sel_pat;
-                                        self.p.playlist.push(Clip { track, bar: step / STEPS_PER_BAR, pat, off: step % STEPS_PER_BAR });
+                                        self.p.playlist.push(Clip { track, bar: step / spb(), pat, off: step % spb() });
                                         self.cambios = true;
                                         self.send();
                                         cerrar = true;

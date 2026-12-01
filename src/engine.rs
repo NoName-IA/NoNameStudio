@@ -847,13 +847,14 @@ impl Engine {
     /// Golpe del metrónomo en el paso `s` (respeta sonido, volumen, acento y subdivisión).
     fn clic(&mut self, delay: u32, s: u64) {
         let st = &self.status;
-        let sub = if st.metro_sub.load(Ordering::Relaxed) == 1 { 2 } else { 4 };
+        let tiempo = spt() as u64;
+        let sub = if st.metro_sub.load(Ordering::Relaxed) == 1 { 2 } else { tiempo };
         if s % sub != 0 {
             return;
         }
         let vol = f32::from_bits(st.metro_vol.load(Ordering::Relaxed)).clamp(0.0, 1.5);
-        let fuerte = s % 16 == 0 && st.metro_acento.load(Ordering::Relaxed);
-        let debil = s % 4 != 0; // corcheas entre tiempos: más suaves
+        let fuerte = s % spb() as u64 == 0 && st.metro_acento.load(Ordering::Relaxed);
+        let debil = s % tiempo != 0; // corcheas entre tiempos: más suaves
         // (agudo del acento, agudo normal, caída, ruido) de cada sonido
         let (fa, fn_, dec, ruido) = match st.metro_sonido.load(Ordering::Relaxed) {
             1 => (2400.0, 1700.0, 0.006, 0.5),
@@ -1374,7 +1375,7 @@ impl Engine {
         if self.playing && self.precuenta == 0 {
             // se programa un poco por adelantado para que la humanización pueda adelantar golpes
             let end = self.pos + frames as f64 + LOOKAHEAD;
-            let song_steps = (self.proj.song_bars() * STEPS_PER_BAR) as u64;
+            let song_steps = (self.proj.song_bars() * spb()) as u64;
             let looping = self.looping().is_some();
             loop {
                 let st = self.k as f64 * sps;
@@ -1680,7 +1681,7 @@ pub fn render_song_with(proj: &Project, bank: &Bank, sr: f32, progress: &AtomicU
     e.offline = true;
     setup(&mut e);
     e.start(Mode::Song, 0);
-    let steps = (proj.song_bars() * STEPS_PER_BAR) as f64;
+    let steps = (proj.song_bars() * spb()) as f64;
     let total = (steps * e.sps() + 2.6 * sr as f64) as usize;
     let mut out = Vec::with_capacity(total * 2 + 2048);
     let mut buf = vec![0f32; 1024];

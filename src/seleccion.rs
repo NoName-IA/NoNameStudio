@@ -158,7 +158,7 @@ impl StudioApp {
             match item {
                 ClipCopia::Pat(pat) => {
                     if self.p.pattern(*pat).is_some() {
-                        self.p.playlist.push(Clip { track: t, bar: s / STEPS_PER_BAR, pat: *pat, off: s % STEPS_PER_BAR });
+                        self.p.playlist.push(Clip { track: t, bar: s / spb(), pat: *pat, off: s % spb() });
                         nuevos.push((Kind::Pat, self.p.playlist.len() - 1));
                     }
                 }
@@ -204,7 +204,9 @@ impl StudioApp {
 
     /// Clips que toca un recuadro (en coordenadas de la pantalla).
     pub(super) fn clips_en_recuadro(&self, caja: Rect, org: Pos2, spx: f32) -> Vec<(Kind, usize)> {
-        let rect_de = |t: u32, s: u32, l: u32| Rect::from_min_size(Pos2::new(org.x + s as f32 * spx, org.y + t as f32 * TH + 2.0), Vec2::new(l as f32 * spx, TH - 4.0));
+        let filas = self.filas_pl();
+        let fy = |t: u32| filas.get(t as usize).map(|f| f.0).unwrap_or(t as f32 * TH);
+        let rect_de = |t: u32, s: u32, l: u32| Rect::from_min_size(Pos2::new(org.x + s as f32 * spx, org.y + fy(t) + 2.0), Vec2::new(l as f32 * spx, TH - 4.0));
         let mut v = vec![];
         for kind in [Kind::Pat, Kind::Audio, Kind::Auto] {
             let n = match kind {

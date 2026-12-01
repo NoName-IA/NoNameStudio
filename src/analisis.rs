@@ -401,3 +401,130 @@ pub fn distancia(a: &[f32; 5], b: &[f32; 5]) -> f32 {
     let pesos = [0.6, 1.4, 1.0, 1.0, 1.2];
     a.iter().zip(b).zip(pesos).map(|((x, y), w)| (x - y).powi(2) * w).sum::<f32>().sqrt()
 }
+
+/// Tono de un audio: (tónica 0 = Do, ¿menor?, seguridad 0..1). Suma la energía de cada nota
+/// (croma) y la compara con los perfiles de Krumhansl de las 24 tonalidades. None si casi no hay
+/// notas (por ejemplo, una batería sola).
+pub fn detectar_tono(b: &Buf) -> Option<(u8, bool, f32)> {
+    let x = b.mono();
+    let sr = b.sr as f32;
+    let n = 8192usize;
+    let hop = 4096usize;
+    let max = (sr * 30.0) as usize;
+    let x = &x[..x.len().min(max)];
+    if x.len() < n {
+        return None;
+    }
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(n);
+    let mut entrada = fft.make_input_vec();
+    let mut salida = fft.make_output_vec();
+    let ventana: Vec<f32> = (0..n).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos()).collect();
+    // a qué nota va cada bin (entre 55 Hz y 2,1 kHz)
+    let nota_de: Vec<Option<usize>> = (0..n / 2 + 1)
+        .map(|k| {
+            let f = k as f32 * sr / n as f32;
+            if !(55.0..=2100.0).contains(&f) {
+                return None;
+            }
+            let m = 69.0 + 12.0 * (f / 440.0).log2();
+            let r = m.round();
+            ((m - r).abs() < 0.35).then(|| (r as i32).rem_euclid(12) as usize)
+        })
+        .collect();
+    let mut croma = [0f32; 12];
+    let mut i = 0;
+    while i + n <= x.len() {
+        for (k, e) in entrada.iter_mut().enumerate() {
+            *e = x[i + k] * ventana[k];
+        }
+        if fft.process(&mut entrada, &mut salida).is_ok() {
+            // por tramo, normalizado: que los tramos fuertes no tapen a los suaves
+            let mut c = [0f32; 12];
+            for (k, z) in salida.iter().enumerate() {
+                if let Some(pc) = nota_de[k] {
+                    c[pc] += z.norm().sqrt();
+                }
+            }
+            let s: f32 = c.iter().sum();
+            if s > 1e-4 {
+                for (a, v) in croma.iter_mut().zip(c) {
+                    *a += v / s;
+                }
+            }
+        }
+        i += hop;
+    }
+    let total: f32 = croma.iter().sum();
+    if total < 1e-3 {
+        return None;
+    }
+    const MAYOR: [f32; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+    const MENOR: [f32; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+    let corr = |perfil: &[f32; 12], t: usize| -> f32 {
+        let mp = perfil.iter().sum::<f32>() / 12.0;
+        let mc = total / 12.0;
+        let (mut num, mut da, mut db) = (0f32, 0f32, 0f32);
+        for k in 0..12 {
+            let a = perfil[k] - mp;
+            let b = croma[(k + t) % 12] - mc;
+            num += a * b;
+            da += a * a;
+            db += b * b;
+        }
+        num / (da.sqrt() * db.sqrt()).max(1e-9)
+    };
+    let mut mejor = (0u8, false, -2f32);
+    let mut segunda = -2f32;
+    for t in 0..12 {
+        for (menor, perfil) in [(false, &MAYOR), (true, &MENOR)] {
+            let c = corr(perfil, t);
+            if c > mejor.2 {
+                segunda = mejor.2;
+                mejor = (t as u8, menor, c);
+            } else if c > segunda {
+                segunda = c;
+            }
+        }
+    }
+    // croma casi plano (ruido o batería): sin tono claro
+    let max = croma.iter().cloned().fold(0f32, f32::max);
+    if mejor.2 < 0.45 || max / (total / 12.0) < 1.35 {
+        return None;
+    }
+    let seguridad = ((mejor.2 - 0.45) * 1.6 + (mejor.2 - segunda) * 4.0).clamp(0.0, 1.0);
+    Some((mejor.0, mejor.1, seguridad))
+}
+
+/// Tono escrito en el nombre del archivo («Am», «C#m», «F# minor», «Eb maj», «_Gm_»…).
+pub fn tono_del_nombre(nombre: &str) -> Option<(u8, bool)> {
+    let base: Vec<char> = nombre.chars().collect();
+    let letras = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+    let pcs = [0u8, 2, 4, 5, 7, 9, 11];
+    for i in 0..base.len() {
+        let Some(li) = letras.iter().position(|l| *l == base[i]) else { continue };
+        // tiene que empezar una palabra
+        if i > 0 && base[i - 1].is_alphanumeric() {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut pc = pcs[li] as i32;
+        if j < base.len() && (base[j] == '#' || base[j] == '♯') {
+            pc += 1;
+            j += 1;
+        } else if j < base.len() && (base[j] == 'b' || base[j] == '♭') && !(j + 1 < base.len() && base[j + 1].is_alphabetic() && base[j + 1] != 'm') {
+            pc -= 1;
+            j += 1;
+        }
+        let resto: String = base[j..].iter().collect::<String>().to_lowercase();
+        let resto = resto.trim_start_matches([' ', '_', '-']);
+        let menor = resto.starts_with("min") || (resto.starts_with('m') && !resto.chars().nth(1).is_some_and(|c| c.is_alphabetic()));
+        let mayor = resto.starts_with("maj") || resto.starts_with("major");
+        // la letra sola tiene que terminar la palabra («A» de «Amor» no cuenta)
+        let fin_palabra = j >= base.len() || !base[j].is_alphanumeric();
+        if menor || mayor || fin_palabra {
+            return Some((pc.rem_euclid(12) as u8, menor));
+        }
+    }
+    None
+}

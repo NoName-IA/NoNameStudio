@@ -29,8 +29,9 @@ impl StudioApp {
     pub(super) fn ruido_sync(&self) {
         let m = &self.status.monitor;
         m.ruido_on.store(cfg!(not(target_os = "android")) && self.settings.quitar_ruido, Ordering::Relaxed);
-        m.ruido_canto.store(self.settings.ruido_canto, Ordering::Relaxed);
-        m.ruido_int.store(self.settings.ruido_intensidad.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        // siempre el motor para cantar (el de hablar deformaba las notas)
+        m.ruido_canto.store(true, Ordering::Relaxed);
+        m.ruido_int.store(RUIDO_INTENSIDAD.to_bits(), Ordering::Relaxed);
     }
 
     pub(super) fn escucha_sync(&mut self) {
@@ -215,11 +216,14 @@ impl StudioApp {
                 if !franja {
                     ui.add_space(6.0);
                 }
-                #[cfg(not(target_os = "android"))]
-                self.ruido_ui(ui, franja);
-                #[cfg(not(target_os = "android"))]
-                ui.add_space(if franja { 0.0 } else { 4.0 });
-                self.nivelado_ui(ui, franja);
+                // «Quitar ruido» y «Volumen parejo», una debajo de la otra
+                ui.vertical(|ui| {
+                    #[cfg(not(target_os = "android"))]
+                    self.ruido_ui(ui, franja);
+                    #[cfg(not(target_os = "android"))]
+                    ui.add_space(4.0);
+                    self.nivelado_ui(ui, franja);
+                });
                 // efectos de voz del canal elegido (se oyen en la canción y al exportar)
                 if let Some(c) = self.p.channel(self.sel_ch).filter(|c| matches!(c.inst, Inst::Audio | Inst::Vocal)).cloned() {
                     if !franja {
@@ -731,104 +735,25 @@ impl StudioApp {
     }
 
     /// «Quitar ruido» del micrófono (DeepFilterNet, como el filtro de ruido de Discord). Solo en PC.
-    /// Un clic lo prende o lo apaga; doble clic lo deja en «Solo mi voz» (se quita todo lo de alrededor).
+    /// Un clic lo prende o lo apaga (con intensidad fija).
     #[cfg(not(target_os = "android"))]
     fn ruido_ui(&mut self, ui: &mut Ui, franja: bool) {
         let grabando = self.rec.is_some() || self.rec_track.is_some();
         let on = self.settings.quitar_ruido;
-        let f = self.settings.ruido_intensidad;
-        let tipo = if self.settings.ruido_canto { "Cantar" } else { "Hablar" };
-        let estado = if !on {
-            "Doble clic: solo tu voz".to_string()
-        } else if f >= 0.99 {
-            format!("{tipo} · Solo tu voz")
-        } else {
-            format!("{tipo} · {}", modo_ruido(f).map(|k| MODOS_RUIDO[k].0.to_string()).unwrap_or_else(|| format!("{:.0} %", f * 100.0)))
-        };
+        let estado = if on { "Encendido" } else { "Apagado" };
         let ancho = if franja { 240.0 } else { 230.0 };
-        let resp = tarjeta(ui, ancho, on, !grabando, &icono_ruido, "Quitar ruido", &estado);
+        let resp = tarjeta(ui, ancho, on, !grabando, &icono_ruido, "Quitar ruido", estado);
         let resp = if grabando {
             resp.on_hover_text("Se puede cambiar cuando termines de grabar")
         } else {
-            resp.on_hover_text("Quita el ruido de fondo. Lo que te escuchas y lo que se graba salen limpios.\n\nCantar: quita el ventilador, el aire y el zumbido sin tocar las notas.\nHablar: inteligencia artificial (DeepFilterNet), quita también teclado y gente, pero deforma el canto.\n\nClic: prender o apagar.\nDoble clic: «Solo mi voz», quita todo el sonido a tu alrededor.")
+            resp.on_hover_text("Quita el ruido de fondo (ventilador, aire, zumbido) sin tocar las notas. Lo que te escuchas y lo que se graba salen limpios.
+
+Clic: prender o apagar.")
         };
-        if !grabando {
-            if resp.double_clicked() {
-                self.poner_ruido(true, 1.0);
-                self.msg = "Solo tu voz: se quita todo el sonido a tu alrededor".into();
-            } else if resp.clicked() {
-                self.poner_ruido(!on, f);
-                self.msg = if !on { "Quitar ruido: encendido".into() } else { "Quitar ruido: apagado".into() };
-            }
+        if !grabando && resp.clicked() {
+            self.poner_ruido(!on, RUIDO_INTENSIDAD);
+            self.msg = if !on { "Quitar ruido: encendido".into() } else { "Quitar ruido: apagado".into() };
         }
-        if !self.settings.quitar_ruido {
-            return;
-        }
-        // para qué: cantar o hablar (cambia el motor; se elige al abrir el micrófono)
-        ui.add_space(4.0);
-        let (fila, _) = ui.allocate_exact_size(Vec2::new(ancho, 26.0), Sense::hover());
-        ui.painter().rect_filled(fila, 13, Color32::from_gray(20));
-        let w = fila.width() / 2.0;
-        let tipos = [
-            ("Cantar", true, "Para cantar y rapear: quita el ruido de fondo constante (ventilador, aire, zumbido) sin deformar las notas"),
-            ("Hablar", false, "Para hablar o narrar: inteligencia artificial que quita también ruidos que cambian (teclado, gente), pero deforma las notas al cantar"),
-        ];
-        for (k, (nombre, canto, ayuda)) in tipos.iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(fila.left() + w * k as f32, fila.top()), Vec2::new(w, fila.height())).shrink(2.0);
-            let sense = if grabando { Sense::hover() } else { Sense::click() };
-            let resp = ui.interact(r, ui.id().with(("tipo_ruido", k)), sense).on_hover_text(if grabando { "Se puede cambiar cuando termines de grabar" } else { *ayuda });
-            let sel = self.settings.ruido_canto == *canto;
-            let p = ui.painter();
-            if sel {
-                p.rect_filled(r, 11, Color32::from_gray(70));
-            } else if resp.hovered() && !grabando {
-                p.rect_filled(r, 11, Color32::from_gray(40));
-            }
-            p.text(r.center(), Align2::CENTER_CENTER, *nombre, FontId::proportional(12.0), if sel { Color32::WHITE } else { Color32::from_gray(170) });
-            if resp.clicked() && !sel {
-                self.settings.ruido_canto = *canto;
-                self.save_settings();
-                // otro motor: se vuelve a abrir el micrófono si te estás escuchando
-                self.mic_mon = None;
-                self.escucha_sync();
-                self.msg = if *canto { "Quitar ruido para cantar".into() } else { "Quitar ruido para hablar".into() };
-            }
-        }
-        // modos rápidos
-        ui.add_space(4.0);
-        let actual = modo_ruido(self.settings.ruido_intensidad);
-        let (fila, _) = ui.allocate_exact_size(Vec2::new(ancho, 26.0), Sense::hover());
-        ui.painter().rect_filled(fila, 13, Color32::from_gray(20));
-        let w = fila.width() / MODOS_RUIDO.len() as f32;
-        for (k, (nombre, valor, ayuda)) in MODOS_RUIDO.iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(fila.left() + w * k as f32, fila.top()), Vec2::new(w, fila.height())).shrink(2.0);
-            let resp = ui.interact(r, ui.id().with(("modo_ruido", k)), Sense::click()).on_hover_text(*ayuda);
-            let sel = actual == Some(k);
-            let p = ui.painter();
-            if sel {
-                p.rect_filled(r, 11, Color32::WHITE);
-            } else if resp.hovered() {
-                p.rect_filled(r, 11, Color32::from_gray(40));
-            }
-            p.text(r.center(), Align2::CENTER_CENTER, *nombre, FontId::proportional(12.0), if sel { Color32::from_gray(17) } else { Color32::from_gray(200) });
-            if resp.clicked() {
-                self.poner_ruido(true, *valor);
-            }
-        }
-        // ajuste fino
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = ancho - 70.0;
-            let r = ui.add(egui::Slider::new(&mut self.settings.ruido_intensidad, 0.0..=1.0).show_value(false));
-            ui.label(RichText::new(if self.settings.ruido_intensidad >= 0.99 { "Máx.".to_string() } else { format!("{:.0} %", self.settings.ruido_intensidad * 100.0) }).small().color(DIM));
-            let r = r.on_hover_text("Cuánto ruido se quita");
-            if r.changed() {
-                self.ruido_sync();
-            }
-            if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                self.save_settings();
-            }
-        });
     }
 
     /// Prende o apaga el filtro y fija su intensidad (si se prende o se apaga, se vuelve a abrir el micrófono).
@@ -943,19 +868,8 @@ fn nombre_acorde(m: u16) -> String {
     (0..12).filter(|i| (m >> i) & 1 == 1).map(|i| KEY_NAMES[i]).collect::<Vec<_>>().join(" · ")
 }
 
-/// Modos rápidos de «Quitar ruido»: nombre, intensidad y ayuda.
-#[cfg(not(target_os = "android"))]
-const MODOS_RUIDO: [(&str, f32, &str); 3] = [
-    ("Suave", 0.35, "Baja el ruido sin tocar casi nada la voz"),
-    ("Normal", 0.7, "Quita casi todo el ruido de fondo"),
-    ("Solo mi voz", 1.0, "Quita lo más que se puede del sonido a tu alrededor (también con doble clic en la tarjeta)"),
-];
-
-/// Qué modo rápido coincide con la intensidad (si es un valor a mano, ninguno).
-#[cfg(not(target_os = "android"))]
-fn modo_ruido(f: f32) -> Option<usize> {
-    MODOS_RUIDO.iter().position(|m| (m.1 - f).abs() < 0.015 || (m.1 >= 0.99 && f >= 0.99))
-}
+/// Intensidad fija de «Quitar ruido» (quita casi todo el ruido de fondo sin tocar la voz).
+const RUIDO_INTENSIDAD: f32 = 0.7;
 
 fn mezclar(a: Color32, b: Color32, t: f32) -> Color32 {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;

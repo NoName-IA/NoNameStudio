@@ -45,7 +45,7 @@ fn tallo(file: &str) -> String {
 }
 
 /// Lee el audio de varias carpetas (recorre hasta 3 niveles) para buscar sonidos parecidos.
-fn candidatos(dirs: &[PathBuf]) -> Vec<PathBuf> {
+pub(super) fn candidatos(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut pila: Vec<(PathBuf, u32)> = dirs.iter().map(|d| (d.clone(), 0)).collect();
     while let Some((d, nivel)) = pila.pop() {
@@ -367,7 +367,7 @@ impl StudioApp {
                     let s = t0.max(0.0);
                     lista.push(Note { s: s.floor() as u32, l: ((t1 - s).round() as u32).max(1), m: n.midi, v: n.vel, o: s.fract() });
                 }
-                let bars = largo.div_ceil(STEPS_PER_BAR).max(1);
+                let bars = largo.div_ceil(spb()).max(1);
                 let ch = self.p.new_id();
                 let mut canal = Channel::new(ch, Inst::Synth);
                 canal.name = format!("MIDI de {}", tallo(c.file())).chars().take(22).collect();
@@ -378,7 +378,7 @@ impl StudioApp {
                 let total = lista.len();
                 pat.notes.insert(ch, lista);
                 self.p.patterns.push(pat);
-                let track = self.free_track(c.start, bars * STEPS_PER_BAR);
+                let track = self.free_track(c.start, bars * spb());
                 self.ensure_tracks(track + 1);
                 let mut clip = Clip { track, bar: 0, pat: pid, off: 0 };
                 clip.poner_inicio(c.start);
@@ -406,7 +406,7 @@ impl StudioApp {
     }
 
     /// Deja un audio recién creado listo para sonar.
-    fn registrar(&mut self, name: &str, b: Buf) {
+    pub(super) fn registrar(&mut self, name: &str, b: Buf) {
         let b = Arc::new(b);
         self.wave_peaks.insert(name.to_string(), (Arc::new(b.peaks(4000)), b.secs()));
         self.files.insert(name.to_string(), b.clone());
@@ -434,14 +434,14 @@ impl StudioApp {
             ui.label(RichText::new("No se encontraron sonidos. Agrega carpetas con samples en el navegador (favoritas o kits).").color(DIM));
             return;
         }
-        ui.label(RichText::new("Del más parecido al menos parecido. ▶ para escuchar, «Agregar» lo pone en una pista nueva.").small().color(DIM));
+        ui.label(RichText::new("Del más parecido al menos parecido. «Escuchar» para oírlo, «Agregar» lo pone en una pista nueva.").small().color(DIM));
         let alto = if self.plat.mobile { 36.0 } else { 26.0 };
         let mut escuchar = None;
         let mut agregar = None;
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
             for (p, d) in &lista {
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("▶").min_size(Vec2::new(alto, alto))).on_hover_text("Escuchar").clicked() {
+                    if ui.add(egui::Button::new("Escuchar").min_size(Vec2::new(0.0, alto))).on_hover_text("Escuchar").clicked() {
                         escuchar = Some(p.clone());
                     }
                     if ui.add(egui::Button::new("Agregar").min_size(Vec2::new(0.0, alto))).clicked() {
@@ -510,7 +510,11 @@ impl StudioApp {
             });
         });
         egui::CollapsingHeader::new(RichText::new("Splitter (separar en pistas)").strong()).id_salt("plm_split").show(ui, |ui| {
-            ui.label(RichText::new("Separa la canción por lo que suena en cada parte. No usa inteligencia artificial: es aproximado.").small().color(DIM));
+            if ui.add(egui::Button::new(RichText::new("Separar con IA y recrear la canción…").strong()).min_size(Vec2::new(ui.available_width(), alto))).on_hover_text("La mejor calidad: voz con Mel-Band RoFormer y los instrumentos con Demucs; además toma el tempo y la tonalidad y la recrea con los instrumentos del estudio").clicked() {
+                self.abrir_separador(Some(id));
+                *close = true;
+            }
+            ui.label(RichText::new("Rápido, sin inteligencia artificial (aproximado):").small().color(DIM));
             for (t, modo) in [("2 pistas — voz e instrumental", Separar::Dos), ("4 pistas — voz, batería, bajo y otros", Separar::Cuatro), ("Batería — bombo, caja, platillos y resto", Separar::Bateria)] {
                 if ui.add(egui::Button::new(t).min_size(Vec2::new(ui.available_width(), alto))).clicked() {
                     self.separar_clip(id, modo);

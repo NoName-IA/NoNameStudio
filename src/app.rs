@@ -50,6 +50,27 @@ mod herramientas_ui;
 mod pistas_extra;
 #[path = "utilidades_ui.rs"]
 mod utilidades_ui;
+#[path = "roll_pc.rs"]
+mod roll_pc;
+#[path = "roll_lateral.rs"]
+mod roll_lateral;
+#[path = "vistas_ui.rs"]
+mod vistas_ui;
+use vistas_ui::AnimVistas;
+#[path = "separador_ui.rs"]
+mod separador_ui;
+use separador_ui::Separador;
+#[path = "rack_orden.rs"]
+mod rack_orden;
+use rack_orden::ArrastreRack;
+#[path = "paleta_ui.rs"]
+mod paleta_ui;
+use paleta_ui::Paleta;
+#[path = "roll_partitura.rs"]
+mod roll_partitura;
+#[path = "teclas_inteligentes.rs"]
+mod teclas_inteligentes;
+use teclas_inteligentes::TeclasInt;
 use utilidades_ui::{Afinador, AutoVivo, Latencia};
 use herramientas_ui::Salida;
 use retune_view::Retune;
@@ -353,6 +374,28 @@ pub struct StudioApp {
     similares: Option<(u32, Vec<(PathBuf, f32)>, bool)>,
     /// menú «+ Añadir pista» abierto: (posición, cuadros que lleva abierto)
     menu_pista_nueva: Option<(Pos2, u32)>,
+    /// ayuda del Piano Roll según dónde está el cursor (PC)
+    roll_ayuda: String,
+    /// Piano Roll (PC): escuchar al poner notas y panel lateral abierto
+    roll_escuchar: bool,
+    /// PC: borrando notas con el botón derecho apretado
+    roll_borrando: bool,
+    /// pestañas de las vistas: animación y si el último cambio fue con F5…F8
+    anim_vistas: AnimVistas,
+    teclas_int: TeclasInt,
+    /// zoom de la Playlist y del Piano Roll en el cuadro anterior (para vincularlos)
+    zoom_prev: (f32, f32),
+    /// el zoom del Piano Roll lo cambiaste tú en este cuadro (no el ajuste automático)
+    zoom_toque: bool,
+    /// el Piano Roll muestra la partitura en vez de la cuadrícula
+    roll_partitura: bool,
+    paleta: Paleta,
+    rack_arrastre: ArrastreRack,
+    separador: Separador,
+    /// filas del Channel Rack de este cuadro (canal, rectángulo) para ordenar arrastrando
+    rack_filas: Vec<(u32, Rect)>,
+    vista_por_tecla: bool,
+    roll_lateral: bool,
     /// herramientas: afinador, prueba de latencia, aprender MIDI, automatización en vivo, AutoMix
     afinador: Option<Afinador>,
     latencia: Option<Latencia>,
@@ -610,6 +653,20 @@ impl StudioApp {
             retune_cargando: None,
             similares: None,
             menu_pista_nueva: None,
+            roll_ayuda: String::new(),
+            roll_escuchar: true,
+            roll_borrando: false,
+            anim_vistas: AnimVistas::default(),
+            teclas_int: TeclasInt::default(),
+            zoom_prev: (0.0, 0.0),
+            zoom_toque: false,
+            roll_partitura: false,
+            paleta: Paleta::default(),
+            rack_arrastre: ArrastreRack::default(),
+            separador: Separador::default(),
+            rack_filas: vec![],
+            vista_por_tecla: false,
+            roll_lateral: true,
             afinador: None,
             latencia: None,
             midi_aprender: None,
@@ -873,7 +930,16 @@ impl StudioApp {
         } else if self.playing() {
             self.stop()
         } else {
-            let from = if self.song_mode { self.play_from } else { 0 };
+            let from = if !self.song_mode {
+                0
+            } else if self.view == View::Roll && self.roll_es_completo() {
+                // en el Piano Roll el cabezal arranca en el inicio del patrón que editas
+                // (su primera aparición en la canción)
+                let pid = self.sel_pat;
+                self.p.playlist.iter().filter(|c| c.pat == pid).map(|c| c.inicio()).min().unwrap_or(self.play_from)
+            } else {
+                self.play_from
+            };
             self.play(from)
         }
     }
@@ -1305,7 +1371,7 @@ impl StudioApp {
             let ancho = ui.available_width();
             // la derecha tiene su lugar fijo; la izquierda usa lo que queda y nunca se monta encima
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.barra_der(ui, !compact && ancho > 1800.0, compact);
+                self.barra_der(ui, !compact && ancho > 1750.0, compact);
                 ui.add_space(if compact { 6.0 } else { 14.0 });
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let caja = ui.max_rect();
@@ -1334,7 +1400,7 @@ impl StudioApp {
         // lo básico (transporte, tempo, swing y nombre) ocupa unos 1040 px; el título y los rótulos solo si caben
         let extra = libre - 1040.0;
         // el nombre de la app siempre se ve en la PC (en el teléfono, solo el logo)
-        let con_titulo = !compact;
+        let con_titulo = !compact && libre > 1080.0;
         let con_rotulos = !compact && extra > 235.0;
         if let Some(t) = &self.logo {
             ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(30.0))).on_hover_text(concat!("NoName Studio ", env!("CARGO_PKG_VERSION")));
@@ -1405,7 +1471,8 @@ impl StudioApp {
         }
         // LCD
         let s = if playing { self.status.pos().max(0.0) as u64 } else { 0 };
-        let lcd = format!("{:03}:{}:{:02}", s / 16 + 1, (s / 4) % 4 + 1, s % 4 + 1);
+        let (cb, tb) = (spb() as u64, spt() as u64);
+        let lcd = format!("{:03}:{}:{:02}", s / cb + 1, (s % cb) / tb + 1, s % tb + 1);
         Frame::new().fill(Color32::from_gray(12)).corner_radius(5).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
             ui.label(RichText::new(lcd).monospace().size(16.0).color(ACCENT2));
         });
@@ -1418,6 +1485,38 @@ impl StudioApp {
         if r.changed() {
             self.p.bpm = bpm.round();
             self.send();
+        }
+        // compás (4/4, 3/4, 6/8…)
+        let mut nuevo = None;
+        egui::ComboBox::from_id_salt("compas").width(46.0).selected_text(self.p.compas_txt()).show_ui(ui, |ui| {
+            for (n, d) in COMPASES {
+                let txt = format!("{n}/{d}");
+                let ayuda = match (n, d) {
+                    (4, 4) => "El de casi todo: pop, trap, reggaetón, house",
+                    (3, 4) => "Vals, baladas lentas",
+                    (2, 4) => "Marchas, cumbia, polka",
+                    (5, 4) => "Rock progresivo, jazz",
+                    (6, 8) => "Baladas con balanceo, bachata lenta, rock lento",
+                    (7, 8) => "Ritmos de los Balcanes, rock raro",
+                    (9, 8) => "Danzas con tres grupos de tres",
+                    _ => "Blues lento con tresillos (shuffle)",
+                };
+                if ui.selectable_label(self.p.compas == (n, d), txt).on_hover_text(ayuda).clicked() {
+                    nuevo = Some((n, d));
+                }
+            }
+        })
+        .response
+        .on_hover_text("Compás: cuántos tiempos tiene cada compás");
+        if let Some((n, d)) = nuevo.filter(|c| *c != self.p.compas) {
+            self.snap();
+            let viejo = spb();
+            self.p.cambiar_compas(n, d);
+            if self.snap_steps == viejo {
+                self.snap_steps = spb();
+            }
+            self.send();
+            self.msg = format!("Compás {n}/{d}");
         }
         if con_rotulos {
             ui.label(RichText::new("SWING").small().color(DIM));
@@ -1592,7 +1691,7 @@ impl StudioApp {
         }
     }
 
-    fn barra_der(&mut self, ui: &mut Ui, cpu: bool, compact: bool) {
+    fn barra_der(&mut self, ui: &mut Ui, holgado: bool, compact: bool) {
         let exporting = self.job.as_ref().map(|j| (j.progress.load(Ordering::Relaxed), j.fmt));
         match exporting {
             Some((pr, f)) => {
@@ -1610,7 +1709,9 @@ impl StudioApp {
         }
         // en el teléfono la sonoridad y el mastering están en el menú Archivo
         self.pildora_master(ui, compact);
-        if !compact {
+        // en pantallas angostas el medidor se esconde (la sonoridad sigue en Archivo) para que entren
+        // el tempo, el compás y el swing
+        if !compact && holgado {
             let lufs = self.lufs_text();
             if ui.add(egui::Button::new(RichText::new(lufs).monospace().size(12.0).color(ACCENT2)).min_size(Vec2::new(84.0, 28.0))).on_hover_text("Sonoridad (corto plazo). Clic: NN Master y mastering con un clic").clicked() {
                 self.alternar_win(Win::Master);
@@ -1656,13 +1757,13 @@ impl StudioApp {
                 self.msg = "Beat de ejemplo cargado (Deshacer para volver).".into();
             }
             self.file_menu_extra(ui);
-            if compact {
+            if compact || !holgado {
                 ui.menu_button("Herramientas", |ui| self.menu_herramientas(ui));
             }
             ui.separator();
             ui.label(RichText::new(format!("Exporta en: {}", self.plat.export_dir.display())).small().color(DIM));
         }));
-        if !compact {
+        if !compact && holgado {
             ui.menu_button("Herramientas", |ui| desplazable(ui, |ui| self.menu_herramientas(ui)));
         }
         if icon_button(ui, Ic::Undo, Vec2::new(36.0, 28.0), false, None).on_hover_text("Deshacer (Ctrl+Z)").clicked() {
@@ -1920,18 +2021,17 @@ impl StudioApp {
                         _ => {}
                     }
                 }
+                self.rack_boton_reiniciar(ui);
                 if self.settings.ayudas {
                     ui.label(RichText::new("Clic: paso · clic derecho: golpe suave · arrastrar arriba/abajo: velocidad · nombre: piano roll").small().color(DIM));
                 }
             });
         });
         let cur_step = self.local_step().map(|s| s.floor() as usize);
-        let out = egui::ScrollArea::both().id_salt("rack").auto_shrink([false, false]).scroll_source(egui::scroll_area::ScrollSource { drag: if self.paso_fuerza.is_some() { egui::scroll_area::DragScroll::Never } else { egui::scroll_area::DragScroll::OnTouch }, ..Default::default() }).show(ui, |ui| {
+        let out = egui::ScrollArea::both().id_salt("rack").auto_shrink([false, false]).scroll_source(egui::scroll_area::ScrollSource { drag: if self.paso_fuerza.is_some() || self.rack_arrastre.id.is_some() { egui::scroll_area::DragScroll::Never } else { egui::scroll_area::DragScroll::OnTouch }, ..Default::default() }).show(ui, |ui| {
             ui.add_space(6.0);
             let ids: Vec<u32> = self.p.channels.iter().map(|c| c.id).collect();
-            for id in ids {
-                self.rack_row(ui, id, cur_step);
-            }
+            self.rack_lista(ui, ids, cur_step);
             ui.add_space(30.0);
             if self.settings.ayudas {
                 ui.label(RichText::new("   Arrastra aquí un audio desde el navegador para crear un canal NN Sampler.").small().color(DIM));
@@ -1948,8 +2048,9 @@ impl StudioApp {
         let Some(c) = self.p.channel(id).cloned() else { return };
         let pat = self.cur_pat().clone();
         let n = pat.len_steps() as usize;
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
+        let fila = ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            self.rack_asa(ui, id);
             ui.spacing_mut().slider_width = 52.0;
             let (r, led) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
             ui.painter().circle(r.center(), 6.5, if c.mute { Color32::from_gray(43) } else { GREEN }, Stroke::new(1.0, Color32::BLACK));
@@ -1965,7 +2066,9 @@ impl StudioApp {
             if self.tut_melo_id() == Some(id) {
                 self.tut_mark("melo", r.rect.intersect(ui.clip_rect()));
             }
-            if r.on_hover_text(c.inst.name()).clicked() {
+            let r = r.on_hover_text(format!("{} · clic derecho: duplicar, subir o bajar", c.inst.name()));
+            r.context_menu(|ui| self.rack_menu(ui, id));
+            if r.clicked() {
                 self.sel_ch = id;
                 if c.inst == Inst::Vocal {
                     self.alternar_win(Win::Tune(id));
@@ -2001,7 +2104,8 @@ impl StudioApp {
                 }
                 self.send();
             }
-            let step_x = |i: usize| i as f32 * 24.0 + (i / 16) as f32 * 6.0;
+            let cb = spb() as usize;
+            let step_x = |i: usize| i as f32 * 24.0 + (i / cb) as f32 * 6.0;
             let width = step_x(n - 1) + 22.0;
             if c.inst == Inst::Vocal {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
@@ -2055,7 +2159,7 @@ impl StudioApp {
                 let steps = pat.steps.get(&id).cloned().unwrap_or_default();
                 for i in 0..n {
                     let r = Rect::from_min_size(Pos2::new(rect.left() + step_x(i), rect.top()), Vec2::new(22.0, 28.0));
-                    painter.rect_filled(r, 3, if (i / 4) % 2 == 1 { Color32::from_gray(55) } else { Color32::from_gray(46) });
+                    painter.rect_filled(r, 3, if ((i % cb) / spt() as usize) % 2 == 1 { Color32::from_gray(55) } else { Color32::from_gray(46) });
                     let v = steps.get(i).copied().unwrap_or(0.0);
                     let suena = cur_step == Some(i);
                     if v > 0.0 {
@@ -2266,6 +2370,7 @@ impl StudioApp {
                 self.plugins_reload_all();
             }
         });
+        self.rack_filas.push((id, fila.response.rect));
         if self.open_set.contains(&id) {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(40.0);
@@ -2362,7 +2467,7 @@ impl StudioApp {
             painter.rect_filled(Rect::from_min_max(Pos2::new(r.right() - 6.0, r.top()), r.right_bottom()), 0, Color32::from_black_alpha(18));
             painter.hline(kx..=kx + KW - 1.0, bot - 0.5, Stroke::new(1.0, Color32::from_gray(150)));
             // nombres: en cada Do; con filas grandes (teléfono), en todas las blancas
-            if m % 12 == 0 || rh >= 22.0 {
+            if m % 12 == 0 || rh >= 14.0 {
                 let nombre = if m % 12 == 0 { nname(m) } else { nname(m).trim_end_matches(|c: char| c.is_ascii_digit() || c == '-').to_string() };
                 let col = if m % 12 == key % 12 { Color32::from_rgb(170, 110, 20) } else { Color32::from_gray(70) };
                 painter.text(Pos2::new(kx + KW - 10.0, y + rh / 2.0), Align2::RIGHT_CENTER, nombre, FontId::proportional((rh * 0.5).clamp(9.0, 15.0)), col);
@@ -2394,14 +2499,16 @@ impl StudioApp {
 
     // ---------- piano roll ----------
     fn roll(&mut self, ui: &mut Ui) {
+        // en la PC no hay herramientas que elegir: cada botón del mouse hace lo suyo
+        if !self.plat.mobile {
+            self.roll_modo = 0;
+        }
         let rc = self.roll_ch();
         if self.roll_es_completo() && !self.roll_cel() {
             self.roll_cabecera(ui);
         }
         let cel = self.roll_cel();
-        if !cel {
-            self.roll_barra(ui);
-        } else {
+        if cel {
             // teléfono: barra de transporte abajo y herramientas en el panel lateral
             self.roll_transporte(ui);
         }
@@ -2424,12 +2531,37 @@ impl StudioApp {
                 .show_collapsible(ui, &mut abierto, |ui| {
                     egui::ScrollArea::vertical().id_salt("roll_herr_scroll").show(ui, |ui| {
                         ui.label(RichText::new("HERRAMIENTAS").small().strong().color(DIM));
+                        let w = ui.available_width();
+                        self.boton_partitura(ui, w, 36.0);
+                        let ti = self.wins.contains(&Win::Teclas);
+                        if ui.add(egui::Button::selectable(ti, "Acordes de la escala").min_size(Vec2::new(w, 36.0))).clicked() {
+                            if ti {
+                                self.wins.retain(|x| *x != Win::Teclas);
+                            } else {
+                                self.open_win(Win::Teclas);
+                            }
+                        }
                         self.roll_barra(ui);
                     });
                 });
             self.roll_panel = abierto && self.roll_panel;
         }
+        if !cel {
+            // PC: herramientas en un panel a la izquierda (como el editor MIDI de BandLab)
+            self.roll_lateral(ui, ch);
+        }
+        if self.roll_partitura {
+            let area = egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| self.roll_partitura_ver(ui, ch)).response.rect;
+            if cel {
+                let ctx = ui.ctx().clone();
+                self.roll_pestana(&ctx, area);
+            }
+            return;
+        }
         self.roll_barra_seleccion(ui, ch);
+        if !cel {
+            self.roll_ayuda_barra(ui);
+        }
         let velocity = if !cel || self.roll_fuerza_cel {
             Some(egui::Panel::bottom("vel").exact_size(74.0).frame(Frame::new().fill(BG)).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
@@ -2514,11 +2646,11 @@ impl StudioApp {
                 for s in 0..=steps {
                     let x = gx + s as f32 * cw;
                     let iman = self.roll_iman.max(1);
-                    let (w, c) = if s % 16 == 0 {
+                    let (w, c) = if s % spb() == 0 {
                         (2.0, Color32::from_gray(12))
                     } else if s % iman == 0 {
                         (1.5, Color32::from_gray(20))
-                    } else if s % 4 == 0 {
+                    } else if s % spt() == 0 {
                         (1.0, Color32::from_gray(22))
                     } else {
                         (1.0, Color32::from_gray(29))
@@ -2539,6 +2671,11 @@ impl StudioApp {
                     let r = Rect::from_min_size(Pos2::new(gx + n.s as f32 * cw + 1.0, row_y(n.m) + 1.0), Vec2::new(n.l as f32 * cw - 2.0, rh - 2.0));
                     let a = (0.45 + 0.55 * n.v).clamp(0.0, 1.0);
                     painter.rect_filled(r, 2, c32(pat.color).gamma_multiply(a));
+                    // fuerza de la nota: una rayita adentro, tan larga como fuerte suena (como en BandLab)
+                    if r.height() >= 8.0 && r.width() > 10.0 {
+                        let largo = (r.width() - 8.0) * n.v.clamp(0.0, 1.0);
+                        painter.hline((r.left() + 3.0)..=(r.left() + 3.0 + largo), r.bottom() - 2.5, Stroke::new(1.5, Color32::from_white_alpha(150)));
+                    }
                     if self.roll_sel.contains(&i) {
                         painter.rect_stroke(r, 2, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
                     }
@@ -2575,6 +2712,11 @@ impl StudioApp {
                 }
                 // teclado fijo a la izquierda
                 let kx = rect.left() + vp.min.x;
+                // PC: dónde caería la nota, fila bajo el cursor y ayuda; vacío: cómo empezar
+                if !self.plat.mobile {
+                    self.roll_fantasma(ui, &painter, rect, kx, ch, steps, ns, c32(pat.color));
+                }
+
                 // un piano de verdad (teclas blancas enteras y negras más cortas encima)
                 self.roll_piano(&painter, rect, kx, row_y, rh);
                 self.roll_regla(&ui.painter().clone(), rect, vp, gx, cw, steps);
@@ -2593,6 +2735,7 @@ impl StudioApp {
         if (zoom - 1.0).abs() > 1e-3 {
             self.roll_zx = (self.roll_zx * zoom).clamp(0.4, 3.0);
             self.roll_zoom_manual = true;
+            self.zoom_toque = true;
             ui.ctx().request_repaint();
         }
         if cel {
@@ -2693,10 +2836,12 @@ impl StudioApp {
                 if ui.small_button("−").on_hover_text("Alejar de lado").clicked() {
                     self.roll_zx = (self.roll_zx / 1.25).max(0.4);
                     self.roll_zoom_manual = true;
+                    self.zoom_toque = true;
                 }
                 if ui.small_button("+").on_hover_text("Acercar de lado").clicked() {
                     self.roll_zx = (self.roll_zx * 1.25).min(3.0);
                     self.roll_zoom_manual = true;
+                    self.zoom_toque = true;
                 }
                 ui.add_sized([46.0, 0.0], egui::Label::new(format!("{:.0}%", self.roll_zx * 100.0)))
                     .on_hover_text(format!("{:.1} puntos por paso", self.cw()));
@@ -2779,45 +2924,78 @@ impl StudioApp {
             }
         }
         let secundario = egui::PointerButton::Secondary;
-        if !self.plat.mobile && resp.drag_started_by(secundario) {
-            if let Some(p) = ui.input(|i| i.pointer.press_origin()).filter(|p| !on_keys(*p)) {
-                let (fx, m) = at(p);
-                if let Some(ns) = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)) {
-                    if let Some(i) = hit(ns, fx, m) {
-                        let v = ns[i].v;
-                        self.snap();
-                        self.roll_velocity_drag = Some((pid, ch, i, p.y, v));
+        let medio = egui::PointerButton::Middle;
+        // PC: cada botón del mouse hace una cosa (sin cambiar de herramienta)
+        //  - izquierdo: poner, mover y alargar notas (doble clic: opciones de la nota)
+        //  - derecho: borrar la nota (manteniéndolo apretado y pasando por encima, borra varias)
+        //  - rueda apretada: elegir notas (clic en una nota la suma o la quita; arrastrar: recuadro)
+        if !self.plat.mobile {
+            let der = ui.input(|i| i.pointer.button_down(secundario));
+            if der && (resp.contains_pointer() || self.roll_borrando) {
+                if !self.roll_borrando {
+                    self.roll_borrando = true;
+                    self.snap();
+                }
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| rect.contains(*p) && !on_keys(*p)) {
+                    let (fx, m) = at(p);
+                    let borrar = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).and_then(|ns| hit(ns, fx, m));
+                    if let Some(i) = borrar {
+                        if let Some(ns) = self.p.pattern_mut(pid).and_then(|pp| pp.notes.get_mut(&ch)) {
+                            ns.remove(i);
+                        }
+                        self.roll_sel.clear();
+                        self.cmd(Cmd::Project(Box::new(self.p.clone())));
                     }
                 }
+                return;
             }
-        }
-        if let Some((pat, canal, i, y, inicial)) = self.roll_velocity_drag {
-            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                let v = ((inicial + (y - p.y) / 140.0).clamp(0.05, 1.0) * 100.0).round() / 100.0;
-                if let Some(n) = self.p.pattern_mut(pat).and_then(|pp| pp.notes.get_mut(&canal)).and_then(|ns| ns.get_mut(i)) {
-                    if n.v != v {
-                        n.v = v;
-                        self.msg = format!("Intensidad: {:.0}%", v * 100.0);
-                        self.send();
+            if self.roll_borrando {
+                self.roll_borrando = false;
+                self.send();
+                return;
+            }
+            let ns = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).cloned().unwrap_or_default();
+            if resp.clicked_by(medio) {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let (fx, m) = at(p);
+                    match hit(&ns, fx, m) {
+                        Some(i) => {
+                            if !self.roll_sel.remove(&i) {
+                                self.roll_sel.insert(i);
+                            }
+                        }
+                        None => self.roll_sel.clear(),
                     }
                 }
+                return;
             }
-            if !ui.input(|i| i.pointer.button_down(secundario)) {
-                self.roll_velocity_drag = None;
-            }
-            return;
-        }
-        let clic_derecho = !self.plat.mobile && (resp.secondary_clicked() || (
-            resp.contains_pointer() && ui.input(|i| i.pointer.button_clicked(secundario))
-        ));
-        if clic_derecho {
-            if let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| rect.contains(*p) && !on_keys(*p)) {
-                let (fx, m) = at(p);
-                if let Some(i) = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).and_then(|ns| hit(ns, fx, m)) {
-                    self.roll_menu = Some((i, p, ch, 0));
+            if resp.drag_started_by(medio) {
+                if let Some(p) = ui.input(|i| i.pointer.press_origin()).filter(|p| !on_keys(*p)) {
+                    self.roll_marco = Some(p);
                 }
             }
-            return;
+            if let Some(a) = self.roll_marco {
+                if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+                    if let Some(b) = ui.input(|i| i.pointer.interact_pos()) {
+                        let r = Rect::from_two_pos(a, b);
+                        let gx0 = rect.left() + KW;
+                        let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
+                        let dentro: Vec<usize> = ns
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| Rect::from_min_size(Pos2::new(gx0 + n.s as f32 * cw, rect.top() + (HIGH.saturating_sub(n.m)) as f32 * rh), Vec2::new(n.l as f32 * cw, rh)).intersects(r))
+                            .map(|(i, _)| i)
+                            .collect();
+                        if !ctrl {
+                            self.roll_sel.clear();
+                        }
+                        self.roll_sel.extend(dentro);
+                        self.msg = format!("{} notas elegidas.", self.roll_sel.len());
+                    }
+                    self.roll_marco = None;
+                }
+                return;
+            }
         }
         // modo seleccionar: recuadro, y tocar una nota la agrega o la quita
         if self.roll_modo == 1 {
@@ -2896,7 +3074,9 @@ impl StudioApp {
                     this.roll_drag = Some(if near_end { RollDrag::Resize { idx: grupo } } else { RollDrag::Move { idx: grupo, orig, s0: fx.floor() as i32, m0: m as i32 } });
                 }
                 if dragging || this.plat.mobile {
-                    this.preview(ch, n.m, n.v);
+                    if this.roll_escuchar {
+                        this.preview(ch, n.m, n.v);
+                    }
                 }
             } else {
                 // la nota nueva cae en el imán
@@ -2914,7 +3094,9 @@ impl StudioApp {
                 let new: Vec<usize> = (start..ns.len()).collect();
                 let ms: Vec<u8> = new.iter().map(|&i| ns[i].m).collect();
                 for mm in ms {
-                    this.preview(ch, mm, vel * 0.8);
+                    if this.roll_escuchar {
+                        this.preview(ch, mm, vel * 0.8);
+                    }
                 }
                 if dragging {
                     this.roll_drag = Some(RollDrag::Resize { idx: new });
@@ -2984,10 +3166,10 @@ impl StudioApp {
         let pat = self.cur_pat().clone();
         let gx = rect.left() + KW - self.roll_x;
         let h = rect.height() - 10.0;
-        for s in (0..=pat.len_steps()).step_by(4) {
+        for s in (0..=pat.len_steps()).step_by(spt() as usize) {
             let x = gx + s as f32 * cw;
             if x > rect.left() + KW {
-                painter.vline(x, rect.top()..=rect.bottom(), Stroke::new(1.0, if s % 16 == 0 { Color32::from_gray(12) } else { Color32::from_gray(31) }));
+                painter.vline(x, rect.top()..=rect.bottom(), Stroke::new(1.0, if s % spb() == 0 { Color32::from_gray(12) } else { Color32::from_gray(31) }));
             }
         }
         if let Some(ns) = pat.notes.get(&ch) {
@@ -3002,7 +3184,9 @@ impl StudioApp {
             }
         }
         painter.rect_filled(Rect::from_min_size(rect.min, Vec2::new(KW, rect.height())), 0, Color32::from_gray(25));
-        painter.text(rect.left_top() + Vec2::new(6.0, 8.0), Align2::LEFT_TOP, "VEL.", FontId::proportional(10.0), DIM);
+        painter.text(rect.left_top() + Vec2::new(6.0, 8.0), Align2::LEFT_TOP, "FUERZA", FontId::proportional(10.5), DIM);
+        painter.text(rect.left_top() + Vec2::new(6.0, 24.0), Align2::LEFT_TOP, "arrastra las
+barras", FontId::proportional(9.0), Color32::from_gray(90));
         if resp.drag_started() || resp.clicked() {
             self.snap();
         }
@@ -3251,6 +3435,8 @@ impl StudioApp {
     /// Pestaña o tecla F5/F6/F7/F8: si esa vista ya está abierta abajo, se cierra la zona (en la PC);
     /// si no, se abre con esa vista.
     fn alternar_vista(&mut self, v: View) {
+        // con las teclas el cambio es instantáneo (sin animación)
+        self.vista_por_tecla = true;
         let actual = if self.view == View::Playlist { View::Rack } else { self.view };
         if !self.plat.mobile && self.ver_vista && actual == v {
             self.ver_vista = false;
@@ -3296,7 +3482,7 @@ impl StudioApp {
                     }
                 }
                 let bars = self.p.song_bars();
-                let secs = bars as f64 * 16.0 * self.p.step_secs();
+                let secs = bars as f64 * spb() as f64 * self.p.step_secs();
                 let info = if chica { format!("{}:{:02} · {}", secs as u32 / 60, secs as u32 % 60, self.p.key_label()) } else { format!("Patrón: {} · Canción: {} compases ({}:{:02}) · {}", self.cur_pat().name, bars, secs as u32 / 60, secs as u32 % 60, self.p.key_label()) };
                 ui.label(RichText::new(info).size(12.0).color(ACCENT2));
                 #[cfg(not(target_os = "android"))]
@@ -3355,8 +3541,14 @@ impl eframe::App for StudioApp {
         self.poll_tune();
         self.autosave();
         self.files_poll();
+        self.teclas_int_paso(&ctx);
+        self.zoom_sync();
         self.instrumento_sync();
         self.auto_vivo_paso();
+        // el compás activo es el del proyecto abierto (al abrir, deshacer o cambiar de proyecto)
+        if medidas_compas(self.p.compas.0, self.p.compas.1) != (spb(), spt()) {
+            self.p.aplicar_compas();
+        }
         // el micrófono del afinador y de la prueba de latencia se suelta al cerrar su ventana
         if self.afinador.is_some() && !self.wins.contains(&Win::Afinador) {
             self.afinador = None;
@@ -3481,8 +3673,16 @@ impl eframe::App for StudioApp {
             self.ver_vista = true;
         }
         let roll_full = self.roll_es_completo();
+        // PC: las pestañas de las vistas siempre en el mismo lugar, arriba de todo
+        if !compact {
+            egui::Panel::top("vistas").frame(Frame::new().fill(Color32::from_gray(13)).inner_margin(Margin::symmetric(0, 5))).show(ui, |ui| self.barra_vistas(ui));
+        }
+        let opacidad = self.opacidad_vista(&ctx);
         if roll_full {
-            egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| self.roll(ui));
+            egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| {
+                ui.multiply_opacity(opacidad);
+                self.roll(ui)
+            });
         } else {
 
         egui::Panel::top("top").frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(10, 7))).show(ui, |ui| {
@@ -3548,9 +3748,9 @@ impl eframe::App for StudioApp {
             let v = self.view;
             egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| self.show_view(ui, v));
         } else if !self.ver_vista {
-            // zona de abajo cerrada: las pestañas quedan abajo y la Playlist usa todo el alto
-            egui::Panel::bottom("docktabs_abajo").frame(Frame::new().fill(Color32::from_gray(18)).inner_margin(Margin::symmetric(0, 4))).show(ui, |ui| self.view_tabs(ui, false));
+            // zona de abajo cerrada: la Playlist usa todo el alto
             egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| {
+                ui.multiply_opacity(opacidad);
                 if self.show_playlist {
                     self.playlist(ui);
                 }
@@ -3559,9 +3759,11 @@ impl eframe::App for StudioApp {
             if self.show_playlist {
                 egui::Panel::top("playlist").resizable(true).default_size(ui.available_height() * 0.4).min_size(120.0).frame(Frame::new().fill(PANEL)).show(ui, |ui| self.playlist(ui));
             }
-            egui::Panel::top("docktabs").frame(Frame::new().fill(Color32::from_gray(18)).inner_margin(Margin::symmetric(0, 4))).show(ui, |ui| self.view_tabs(ui, false));
             let v = if self.view == View::Playlist { View::Rack } else { self.view };
-            egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| self.show_view(ui, v));
+            egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| {
+                ui.multiply_opacity(opacidad);
+                self.show_view(ui, v)
+            });
         }
 
         }

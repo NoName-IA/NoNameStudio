@@ -2,7 +2,34 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const STEPS_PER_BAR: u32 = 16;
+/// Pasos (semicorcheas) de un compás según el compás del proyecto abierto (16 en 4/4, 12 en 3/4 o 6/8…).
+static PASOS_COMPAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+/// Pasos de un tiempo (lo que marca el metrónomo): 4 en x/4, 6 en 6/8 · 9/8 · 12/8, 2 en 5/8 · 7/8.
+static PASOS_TIEMPO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+
+/// Pasos de un compás del proyecto abierto.
+pub fn spb() -> u32 {
+    PASOS_COMPAS.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Pasos de un tiempo del proyecto abierto.
+pub fn spt() -> u32 {
+    PASOS_TIEMPO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Compases que se pueden elegir (numerador, denominador).
+pub const COMPASES: [(u32, u32); 8] = [(4, 4), (3, 4), (2, 4), (5, 4), (6, 8), (7, 8), (9, 8), (12, 8)];
+
+/// Pasos de un compás y de un tiempo para ese compás.
+pub fn medidas_compas(num: u32, den: u32) -> (u32, u32) {
+    let den = if den == 8 { 8 } else { 4 };
+    let compas = (num.clamp(1, 16) * 16 / den).max(2);
+    let tiempo = if den == 4 { 4 } else if num % 3 == 0 { 6 } else { 2 };
+    (compas, tiempo)
+}
+
+fn default_compas() -> (u32, u32) {
+    (4, 4)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Inst {
@@ -240,7 +267,7 @@ pub struct Pattern {
 
 impl Pattern {
     pub fn len_steps(&self) -> u32 {
-        self.bars * STEPS_PER_BAR
+        self.bars * spb()
     }
     pub fn set_bars(&mut self, bars: u32) {
         self.bars = bars.max(1);
@@ -271,12 +298,12 @@ pub struct Clip {
 impl Clip {
     /// Paso donde empieza el clip.
     pub fn inicio(&self) -> u32 {
-        self.bar * STEPS_PER_BAR + self.off
+        self.bar * spb() + self.off
     }
     /// Lo pone en ese paso (compás y desfase).
     pub fn poner_inicio(&mut self, paso: u32) {
-        self.bar = paso / STEPS_PER_BAR;
-        self.off = paso % STEPS_PER_BAR;
+        self.bar = paso / spb();
+        self.off = paso % spb();
     }
 }
 
@@ -586,6 +613,9 @@ pub struct Project {
     /// grupos de pistas
     #[serde(default)]
     pub grupos: Vec<GrupoP>,
+    /// compás (numerador, denominador): 4/4, 3/4, 6/8…
+    #[serde(default = "default_compas")]
+    pub compas: (u32, u32),
 }
 
 pub const PALETTE: [[u8; 3]; 8] = [
@@ -600,6 +630,35 @@ pub const PALETTE: [[u8; 3]; 8] = [
 ];
 
 impl Project {
+    /// Deja el compás de este proyecto como el activo (pasos por compás y por tiempo) y agranda los
+    /// pasos de la batería de los patrones si hace falta (nunca los recorta: al volver a 4/4 siguen ahí).
+    pub fn aplicar_compas(&mut self) {
+        let (c, t) = medidas_compas(self.compas.0, self.compas.1);
+        PASOS_COMPAS.store(c, std::sync::atomic::Ordering::Relaxed);
+        PASOS_TIEMPO.store(t, std::sync::atomic::Ordering::Relaxed);
+        for p in self.patterns.iter_mut() {
+            let n = p.len_steps() as usize;
+            for a in p.steps.values_mut() {
+                if a.len() < n {
+                    a.resize(n, 0.0);
+                }
+            }
+        }
+    }
+    /// Cambia el compás: los patrones de la playlist siguen en su mismo compás (el desfase se recorta
+    /// si ya no cabe) y el audio y la automatización quedan en el mismo segundo.
+    pub fn cambiar_compas(&mut self, num: u32, den: u32) {
+        self.compas = (num, den);
+        self.aplicar_compas();
+        let n = spb();
+        for c in self.playlist.iter_mut() {
+            c.off = c.off.min(n - 1);
+        }
+    }
+    /// Texto del compás («3/4»).
+    pub fn compas_txt(&self) -> String {
+        format!("{}/{}", self.compas.0, self.compas.1)
+    }
     /// Ajustes de la pista `t` (los de siempre si no se tocaron).
     pub fn pista(&self, t: usize) -> PistaP {
         self.pistas.get(t).copied().unwrap_or_default()
@@ -646,9 +705,9 @@ impl Project {
         self.channels.iter_mut().find(|c| c.id == id)
     }
     pub fn song_bars(&self) -> u32 {
-        let pats = self.playlist.iter().filter_map(|c| self.pattern(c.pat).map(|p| (c.inicio() + p.bars * STEPS_PER_BAR).div_ceil(STEPS_PER_BAR))).max().unwrap_or(0);
-        let auds = self.audio_clips.iter().map(|c| (c.start + c.len).div_ceil(STEPS_PER_BAR)).max().unwrap_or(0);
-        let auts = self.autos.iter().map(|c| (c.start + c.len).div_ceil(STEPS_PER_BAR)).max().unwrap_or(0);
+        let pats = self.playlist.iter().filter_map(|c| self.pattern(c.pat).map(|p| (c.inicio() + p.bars * spb()).div_ceil(spb()))).max().unwrap_or(0);
+        let auds = self.audio_clips.iter().map(|c| (c.start + c.len).div_ceil(spb())).max().unwrap_or(0);
+        let auts = self.autos.iter().map(|c| (c.start + c.len).div_ceil(spb())).max().unwrap_or(0);
         pats.max(auds).max(auts)
     }
     /// Notas (máscara de 12 bits, bit 0 = Do) de los canales melódicos que suenan en un paso.
@@ -703,7 +762,7 @@ impl Project {
     }
     /// Región de bucle en pasos, si está activa y es válida.
     pub fn loop_steps(&self) -> Option<(u32, u32)> {
-        (self.loop_on && self.loop_b > self.loop_a).then(|| (self.loop_a * STEPS_PER_BAR, self.loop_b * STEPS_PER_BAR))
+        (self.loop_on && self.loop_b > self.loop_a).then(|| (self.loop_a * spb(), self.loop_b * spb()))
     }
     pub fn audio_clip(&self, id: u32) -> Option<&AudioClip> {
         self.audio_clips.iter().find(|c| c.id == id)
@@ -743,6 +802,7 @@ impl Project {
             letras: String::new(),
             master_efectos: vec![],
             grupos: vec![],
+            compas: (4, 4),
             pistas: vec![],
         }
     }
@@ -796,6 +856,7 @@ impl Project {
             letras: String::new(),
             master_efectos: vec![],
             grupos: vec![],
+            compas: (4, 4),
             pistas: vec![],
         };
         let mk = |p: &mut Project, inst: Inst, vol: f32, pan: f32| {

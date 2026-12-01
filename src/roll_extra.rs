@@ -63,7 +63,12 @@ impl StudioApp {
                     }
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new(format!("Piano Roll · {}", self.cur_pat().name)).strong().size(14.0));
+                ui.label(RichText::new(self.cur_pat().name.clone()).strong().size(14.0)).on_hover_text("Patrón que editas");
+                ui.add_space(12.0);
+                // zoom a la derecha
+                if !self.plat.mobile {
+                    self.roll_cabecera_extra(ui);
+                }
             });
         });
         if !self.plat.mobile && ui.input(|i| i.key_pressed(Key::Escape)) && self.roll_menu.is_none() {
