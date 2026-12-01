@@ -124,6 +124,32 @@ pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<std::path::PathBuf, Stri
     Ok(nuevo)
 }
 
+/// Pone el .exe nuevo en lugar del actual sin cerrar la app (actualización automática): la versión
+/// nueva se usa la próxima vez que se abra.
+#[cfg(not(target_os = "android"))]
+pub fn instalar_para_despues(nuevo: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let viejo = exe.with_file_name(format!("{stem}.viejo.exe"));
+    let _ = std::fs::remove_file(&viejo);
+    std::fs::rename(&exe, &viejo).map_err(|e| format!("no se pudo cambiar el programa: {e}"))?;
+    if let Err(e) = std::fs::rename(nuevo, &exe) {
+        let _ = std::fs::rename(&viejo, &exe);
+        return Err(format!("no se pudo cambiar el programa: {e}"));
+    }
+    Ok(())
+}
+
+/// Abre de nuevo la app (ya cambiada por la versión nueva) y cierra esta.
+#[cfg(not(target_os = "android"))]
+pub fn reiniciar() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // current_exe puede apuntar al .viejo.exe (renombrado): se abre el de nombre normal
+    let s = exe.to_string_lossy().replace(".viejo.exe", ".exe");
+    std::process::Command::new(s).spawn().map_err(|e| format!("no se pudo abrir la versión nueva: {e}"))?;
+    std::process::exit(0);
+}
+
 /// Pone el .exe nuevo en lugar del actual y lo abre. Si sale bien, esta app se cierra.
 #[cfg(not(target_os = "android"))]
 pub fn instalar_y_reiniciar(nuevo: &std::path::Path) -> Result<(), String> {

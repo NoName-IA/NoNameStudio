@@ -191,6 +191,16 @@ impl StudioApp {
                 self.send();
                 return;
             }
+            "campana" => {
+                self.settings.act_manual = true;
+                self.fingir_actualizacion();
+                return;
+            }
+            "ajustes_act" => {
+                self.ajuste_sec = 0;
+                self.open_win(Win::Settings);
+                return;
+            }
             "actualizar" => {
                 self.buscar_actualizacion(true);
                 return;

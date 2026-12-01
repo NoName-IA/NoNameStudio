@@ -1534,7 +1534,8 @@ impl StudioApp {
             ui.label(RichText::new("SWING").small().color(DIM));
         }
         let mut sw = self.p.swing;
-        ui.spacing_mut().slider_width = 64.0;
+        // con poco lugar (p. ej. con la campana de actualizaciones) el deslizador se achica
+        ui.spacing_mut().slider_width = if !compact && libre < 1060.0 { 40.0 } else { 64.0 };
         let r = ui.add(egui::Slider::new(&mut sw, 0.0..=0.5).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).on_hover_text("Swing: atrasa un poco los golpes pares para que suene con más groove");
         self.track(&r);
         if r.changed() {
@@ -1714,7 +1715,7 @@ impl StudioApp {
             }
             None => {
                 // botón de metal líquido; el clic abre las opciones de exportar
-                let r = boton_metal(ui, "Exportar", if compact { Vec2::new(96.0, 32.0) } else { Vec2::new(124.0, 34.0) });
+                let r = boton_metal(ui, "Exportar", if compact { Vec2::new(96.0, 32.0) } else if holgado { Vec2::new(124.0, 34.0) } else { Vec2::new(106.0, 34.0) });
                 egui::Popup::menu(&r).show(|ui| desplazable(ui, |ui| self.export_menu(ui)));
                 self.tut_mark("export", r.rect);
             }
@@ -1728,6 +1729,10 @@ impl StudioApp {
             if ui.add(egui::Button::new(RichText::new(lufs).monospace().size(12.0).color(ACCENT2)).min_size(Vec2::new(84.0, 28.0))).on_hover_text("Sonoridad (corto plazo). Clic: NN Master y mastering con un clic").clicked() {
                 self.alternar_win(Win::Master);
             }
+        }
+        // actualizaciones manuales: campana (con bolita si hay una versión nueva)
+        if self.settings.act_manual {
+            self.campana(ui);
         }
         if icon_button(ui, Ic::Gear, Vec2::new(34.0, 28.0), false, None).on_hover_text("Configuración").clicked() {
             self.alternar_win(Win::Settings);
@@ -3867,6 +3872,7 @@ enum Ic {
     Close,
     Undo,
     Rec,
+    Campana,
 }
 
 /// Botón con icono vectorial (no depende de fuentes; se ve igual en Windows y Android).
@@ -3922,6 +3928,19 @@ fn draw_icon(p: &egui::Painter, ic: Ic, c: Pos2, s: f32, col: Color32) {
         }
         Ic::Rec => {
             p.circle_filled(c, s * 0.75, Color32::from_rgb(220, 60, 60));
+        }
+        Ic::Campana => {
+            // cúpula, costados que se abren abajo, borde y badajo
+            let mut pts = vec![Pos2::new(c.x - s * 0.95, c.y + s * 0.6), Pos2::new(c.x - s * 0.7, c.y + s * 0.35), Pos2::new(c.x - s * 0.62, c.y - s * 0.15)];
+            for k in 0..=10 {
+                let a = std::f32::consts::PI * (1.0 + k as f32 / 10.0);
+                pts.push(c + Vec2::new(a.cos() * s * 0.62, -s * 0.15 + a.sin() * s * 0.72));
+            }
+            pts.extend([Pos2::new(c.x + s * 0.62, c.y - s * 0.15), Pos2::new(c.x + s * 0.7, c.y + s * 0.35), Pos2::new(c.x + s * 0.95, c.y + s * 0.6)]);
+            pts.push(pts[0]);
+            p.add(egui::Shape::line(pts, st));
+            p.circle_filled(c + Vec2::new(0.0, s * 0.92), s * 0.22, col);
+            p.circle_filled(c + Vec2::new(0.0, -s * 0.98), s * 0.12, col);
         }
         Ic::Close => {
             p.line_segment([c + Vec2::new(-s * 0.7, -s * 0.7), c + Vec2::new(s * 0.7, s * 0.7)], st);

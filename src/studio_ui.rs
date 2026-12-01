@@ -120,6 +120,8 @@ pub(super) struct Settings {
     pub zoom_vinculado: bool,
     /// versión nueva que dejaste para después («Ahora no»): no se vuelve a avisar al abrir
     pub act_omitida: String,
+    /// actualizaciones manuales: no se bajan solas; la campana de arriba avisa cuando hay una nueva
+    pub act_manual: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -180,6 +182,7 @@ impl Default for Settings {
             midi_map: vec![],
             zoom_vinculado: false,
             act_omitida: String::new(),
+            act_manual: false,
         }
     }
 }
@@ -4429,6 +4432,8 @@ impl StudioApp {
                             ui.add(egui::Slider::new(&mut self.settings.version_min, 1..=30).suffix(" min").text("Una copia cada"));
                         }
                         ui.checkbox(&mut self.settings.preguntar, "Preguntar antes de cerrar si hay cambios sin guardar");
+                        ui.add_space(10.0);
+                        self.ajustes_actualizaciones(ui);
                         ui.add_space(10.0);
                         titulo(ui, "Tutorial");
                         if ui.button("Ver el tutorial ahora").clicked() {
