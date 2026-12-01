@@ -197,6 +197,19 @@ impl StudioApp {
                 self.open_win(Win::Novedades);
                 return;
             }
+            "bajando" => {
+                self.fingir_bajada(std::env::var("NN_AVANCE").ok().and_then(|a| a.parse().ok()).unwrap_or(0.45));
+                return;
+            }
+            "bajando_ventana" => {
+                self.fingir_bajada(0.62);
+                self.open_win(Win::Actualizar);
+                return;
+            }
+            "recien" => {
+                self.actualiz.recien = Some((env!("CARGO_PKG_VERSION").to_string(), -1.0));
+                return;
+            }
             "campana" => {
                 self.settings.act_manual = true;
                 self.fingir_actualizacion();

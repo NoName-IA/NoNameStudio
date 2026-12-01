@@ -3781,6 +3781,7 @@ impl eframe::App for StudioApp {
 
         }
         self.plugin_windows(&ctx);
+        self.avisos_actualizacion(&ctx);
         self.roll_menu_nota(&ctx);
         self.playlist_menu(&ctx);
         self.barra_clip(&ctx);

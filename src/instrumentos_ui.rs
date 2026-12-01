@@ -41,11 +41,31 @@ pub(super) struct NavInst {
 const CAT_BATERIA: usize = 0;
 const CAT_ESTUDIO: usize = 1;
 const N_CATS: usize = 2 + FAMILIAS.len();
+/// los últimos instrumentos que agregaste (va arriba de todo)
+const CAT_RECIENTES: usize = 100;
+const MAX_RECIENTES: usize = 8;
+
+/// Sonido guardado en los ajustes como texto: «b:27» (NN Banco) o «e:Kick» (del estudio).
+fn a_texto(s: Sonido) -> String {
+    match s {
+        Sonido::Banco(p) => format!("b:{p}"),
+        Sonido::Estudio(i) => format!("e:{}", i.name()),
+    }
+}
+
+fn de_texto(t: &str) -> Option<Sonido> {
+    if let Some(p) = t.strip_prefix("b:") {
+        return p.parse().ok().filter(|p| *p <= KIT).map(Sonido::Banco);
+    }
+    let n = t.strip_prefix("e:")?;
+    Inst::ALL.iter().copied().chain([Inst::Plugin]).find(|i| i.name() == n).map(Sonido::Estudio)
+}
 
 fn nombre_cat(c: usize) -> &'static str {
     match c {
         CAT_BATERIA => "Batería",
         CAT_ESTUDIO => "Del estudio",
+        CAT_RECIENTES => "Recientes",
         _ => FAMILIAS[c - 2],
     }
 }
@@ -195,6 +215,7 @@ impl StudioApp {
             ParaQue::Cambiar(id) => self.p.channel(id).map(|c| if c.inst == Inst::Banco { Sonido::Banco(c.gm) } else { Sonido::Estudio(c.inst) }),
             _ => None,
         };
+        let hay_recientes = !self.settings.inst_recientes.is_empty();
         let n = &mut self.nav_inst;
         n.para = para;
         n.buscar.clear();
@@ -202,6 +223,9 @@ impl StudioApp {
         n.elegido = actual;
         if let Some(s) = actual {
             n.cat = categoria_de(s);
+        } else if hay_recientes {
+            // para agregar: primero lo que usaste hace poco
+            n.cat = CAT_RECIENTES;
         } else if n.cat >= N_CATS {
             n.cat = 0;
         }
@@ -234,6 +258,12 @@ impl StudioApp {
             banco::cargar_de_fondo();
         }
         self.cmd(Cmd::PreviewFile(None));
+        // a «Recientes» (el más nuevo primero, sin repetir)
+        let t = a_texto(s);
+        self.settings.inst_recientes.retain(|x| *x != t);
+        self.settings.inst_recientes.insert(0, t);
+        self.settings.inst_recientes.truncate(MAX_RECIENTES);
+        self.save_settings();
         match self.nav_inst.para {
             ParaQue::Cambiar(id) => {
                 self.snap();
@@ -345,7 +375,13 @@ impl StudioApp {
         ui.add_space(6.0);
 
         let buscar = plano(self.nav_inst.buscar.trim());
-        let lista: Vec<Sonido> = if buscar.is_empty() {
+        let recientes: Vec<Sonido> = self.settings.inst_recientes.iter().filter_map(|t| de_texto(t)).filter(|s| !(cambiar && sin_previa(*s))).collect();
+        if self.nav_inst.cat == CAT_RECIENTES && recientes.is_empty() {
+            self.nav_inst.cat = 0;
+        }
+        let lista: Vec<Sonido> = if buscar.is_empty() && self.nav_inst.cat == CAT_RECIENTES {
+            recientes.clone()
+        } else if buscar.is_empty() {
             sonidos(self.nav_inst.cat, cambiar)
         } else {
             (0..N_CATS).flat_map(|c| sonidos(c, cambiar)).filter(|s| plano(nombre(*s)).contains(&buscar) || plano(nombre_cat(categoria_de(*s))).contains(&buscar)).collect()
@@ -359,7 +395,8 @@ impl StudioApp {
             ui.allocate_ui_with_layout(Vec2::new(ancho_cats, alto_cuerpo), Layout::top_down(Align::Min), |ui| {
                 ui.set_min_size(Vec2::new(ancho_cats, alto_cuerpo));
                 egui::ScrollArea::vertical().id_salt("inst_cats").auto_shrink([false, false]).show(ui, |ui| {
-                    for c in 0..N_CATS {
+                    let cats: Vec<usize> = if recientes.is_empty() { (0..N_CATS).collect() } else { std::iter::once(CAT_RECIENTES).chain(0..N_CATS).collect() };
+                    for c in cats {
                         let sel = buscar.is_empty() && self.nav_inst.cat == c;
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(ancho_cats - 12.0, alto_fila), Sense::click());
                         let t = ui.ctx().animate_bool_with_time(resp.id.with("sel"), sel, 0.12);
@@ -373,7 +410,7 @@ impl StudioApp {
                         ui.painter().rect_filled(r, 6, fondo);
                         let col = if sel { Color32::WHITE } else { Color32::from_gray(185) };
                         ui.painter().text(Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, nombre_cat(c), FontId::proportional(13.0), col);
-                        if c == 1 {
+                        if c == 1 || c == CAT_RECIENTES {
                             // raya entre los del estudio y las familias de NN Banco
                             ui.add_space(2.0);
                             let y = ui.cursor().top();

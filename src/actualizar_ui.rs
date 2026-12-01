@@ -33,6 +33,59 @@ pub(super) struct Actualiz {
     manual: bool,
     /// versión que la actualización automática ya instaló
     auto_lista: Option<String>,
+    /// recién actualizada: versión y cuándo empezó el aviso (-1 = todavía no se mostró)
+    pub recien: Option<(String, f64)>,
+}
+
+/// Curva que arranca rápido y frena al llegar.
+fn salida(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Anillo de progreso animado: el arco crece con el avance y un brillo le da la vuelta; en el centro,
+/// una flecha que baja (descargando). `hecho` = terminado: el anillo se cierra y aparece un visto.
+fn anillo(p: &egui::Painter, c: Pos2, r: f32, avance: f32, tiempo: f64, hecho: bool) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let grueso = (r * 0.16).max(2.0);
+    p.circle_stroke(c, r, Stroke::new(grueso, Color32::from_gray(48)));
+    let arco = |a0: f32, a1: f32, col: Color32, g: f32| {
+        let n = (((a1 - a0).abs() / TAU) * 48.0).ceil().max(2.0) as usize;
+        let pts: Vec<Pos2> = (0..=n)
+            .map(|k| {
+                let a = a0 + (a1 - a0) * k as f32 / n as f32;
+                c + Vec2::new(a.cos(), a.sin()) * r
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, Stroke::new(g, col)));
+    };
+    let ini = -FRAC_PI_2;
+    let av = if hecho { 1.0 } else { avance.clamp(0.0, 1.0) };
+    if av > 0.002 {
+        arco(ini, ini + TAU * av, Color32::from_gray(235), grueso);
+    }
+    if !hecho {
+        // brillo que da vueltas (se ve que está trabajando aunque el avance vaya lento)
+        let giro = (tiempo as f32 * 4.2) % TAU;
+        arco(ini + giro, ini + giro + 0.9, Color32::from_white_alpha(110), grueso * 0.7);
+        // flecha que baja
+        let fase = ((tiempo * 1.6) % 1.0) as f32;
+        let dy = (fase - 0.5) * r * 0.5;
+        let alfa = (1.0 - (fase - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+        let col = Color32::from_white_alpha((70.0 + 185.0 * alfa) as u8);
+        let s = r * 0.32;
+        let pc = c + Vec2::new(0.0, dy);
+        let st = Stroke::new((r * 0.11).max(1.5), col);
+        p.line_segment([pc + Vec2::new(0.0, -s), pc + Vec2::new(0.0, s)], st);
+        p.line_segment([pc + Vec2::new(-s * 0.7, s * 0.3), pc + Vec2::new(0.0, s)], st);
+        p.line_segment([pc + Vec2::new(s * 0.7, s * 0.3), pc + Vec2::new(0.0, s)], st);
+    } else {
+        // visto
+        let s = r * 0.42;
+        let st = Stroke::new((r * 0.13).max(2.0), Color32::from_gray(235));
+        p.line_segment([c + Vec2::new(-s, 0.0), c + Vec2::new(-s * 0.25, s * 0.7)], st);
+        p.line_segment([c + Vec2::new(-s * 0.25, s * 0.7), c + Vec2::new(s, -s * 0.6)], st);
+    }
 }
 
 fn leer(a: &Arc<Mutex<EstadoAct>>) -> EstadoAct {
@@ -111,12 +164,117 @@ impl StudioApp {
         }
     }
 
+    /// Pruebas: finge una descarga en curso.
+    pub(super) fn fingir_bajada(&mut self, avance: f32) {
+        self.actualiz.auto = true;
+        self.actualiz.manual = true;
+        let n = Nueva { version: "9.9.9".into(), notas: String::new(), url: String::new(), tam: 53_000_000 };
+        poner(&self.actualiz.estado, EstadoAct::Bajando(n, avance), &self.ctx);
+    }
+
     /// Pruebas: finge que hay una versión nueva.
     pub(super) fn fingir_actualizacion(&mut self) {
         self.actualiz.auto = true;
         self.actualiz.manual = true;
         let n = Nueva { version: "9.9.9".into(), notas: "Prueba".into(), url: String::new(), tam: 14_000_000 };
         poner(&self.actualiz.estado, EstadoAct::Hay(n), &self.ctx);
+    }
+
+    /// Avisos flotantes: la pastilla animada mientras se baja (abajo a la derecha) y el aviso
+    /// «Se actualizó a …» la primera vez que se abre la versión nueva.
+    pub(super) fn avisos_actualizacion(&mut self, ctx: &egui::Context) {
+        let ahora = ctx.input(|i| i.time);
+        let pantalla = ctx.content_rect();
+        let movil = self.plat.mobile;
+        let abajo = if movil { 56.0 } else { 40.0 };
+        // ---- pastilla de la descarga (también en modo automático, donde no hay ventana)
+        let estado = leer(&self.actualiz.estado);
+        let (ver, avance, hecho) = match &estado {
+            EstadoAct::Bajando(n, f) => (Some(n.version.clone()), *f, false),
+            EstadoAct::Lista(n, _) | EstadoAct::Instalada(n) => (Some(n.version.clone()), 1.0, true),
+            _ => (None, 0.0, false),
+        };
+        let id_p = egui::Id::new("act_pastilla");
+        let mostrar = ver.is_some() && !self.wins.contains(&Win::Actualizar);
+        let t = ctx.animate_bool_with_time(id_p, mostrar, 0.25);
+        if t > 0.0 {
+            if let Some(v) = ver.clone().or_else(|| ctx.data(|d| d.get_temp::<String>(id_p.with("v")))) {
+                ctx.data_mut(|d| d.insert_temp(id_p.with("v"), v.clone()));
+                let k = salida(t);
+                let tam = Vec2::new(if movil { 300.0 } else { 270.0 }, if movil { 58.0 } else { 50.0 });
+                let pos = Pos2::new(pantalla.right() - tam.x - 16.0, pantalla.bottom() - abajo - tam.y + (1.0 - k) * 24.0);
+                let resp = egui::Area::new(id_p).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+                    ui.multiply_opacity(k);
+                    let (r, resp) = ui.allocate_exact_size(tam, Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(r.translate(Vec2::new(0.0, 4.0)), 99, Color32::from_black_alpha(90));
+                    p.rect_filled(r, 99, Color32::from_gray(26));
+                    p.rect_stroke(r, 99, Stroke::new(1.0, Color32::from_gray(58)), StrokeKind::Inside);
+                    let rr = tam.y * 0.3;
+                    anillo(p, Pos2::new(r.left() + tam.y * 0.55, r.center().y), rr, avance, ahora, hecho);
+                    let x = r.left() + tam.y * 1.05;
+                    let (t1, t2) = if hecho {
+                        (format!("Versión {v} lista"), "Toca para ver".to_string())
+                    } else {
+                        (format!("Actualizando a la {v}"), format!("{:.0} %", avance * 100.0))
+                    };
+                    p.text(Pos2::new(x, r.center().y - 8.0), Align2::LEFT_CENTER, t1, FontId::proportional(13.5), Color32::WHITE);
+                    p.text(Pos2::new(x, r.center().y + 9.0), Align2::LEFT_CENTER, t2, FontId::proportional(11.0), DIM);
+                    resp
+                });
+                if resp.inner.clicked() {
+                    self.open_win(Win::Actualizar);
+                }
+                ctx.request_repaint();
+            }
+        }
+        // ---- «Se actualizó a la versión …»
+        if let Some((v, t0)) = self.actualiz.recien.clone() {
+            let t0 = if t0 < 0.0 {
+                self.actualiz.recien = Some((v.clone(), ahora));
+                ahora
+            } else {
+                t0
+            };
+            let e = (ahora - t0) as f32;
+            const DURA: f32 = 5.0;
+            if e > DURA {
+                self.actualiz.recien = None;
+            } else {
+                // entra subiendo (0,35 s), se queda y se desvanece al final (0,5 s)
+                let entra = salida(e / 0.35);
+                let sale = ((DURA - e) / 0.5).clamp(0.0, 1.0);
+                let a = entra * sale;
+                let tam = Vec2::new(if movil { 400.0 } else { 360.0 }, if movil { 54.0 } else { 46.0 });
+                let pos = Pos2::new(pantalla.center().x - tam.x / 2.0, pantalla.bottom() - abajo - tam.y + (1.0 - entra) * 30.0);
+                egui::Area::new(egui::Id::new("act_recien")).order(egui::Order::Tooltip).fixed_pos(pos).interactable(false).show(ctx, |ui| {
+                    ui.multiply_opacity(a);
+                    let (r, _) = ui.allocate_exact_size(tam, Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r.translate(Vec2::new(0.0, 4.0)), 99, Color32::from_black_alpha(90));
+                    p.rect_filled(r, 99, Color32::from_gray(232));
+                    // visto que se dibuja de a poco
+                    let c = Pos2::new(r.left() + tam.y * 0.55, r.center().y);
+                    p.circle_filled(c, tam.y * 0.3, Color32::from_gray(20));
+                    let tr = salida((e - 0.2) / 0.4);
+                    if tr > 0.0 {
+                        let s = tam.y * 0.13;
+                        let a0 = c + Vec2::new(-s, 0.0);
+                        let a1 = c + Vec2::new(-s * 0.25, s * 0.7);
+                        let a2 = c + Vec2::new(s, -s * 0.6);
+                        let st = Stroke::new(2.4, Color32::from_gray(235));
+                        let k1 = (tr * 2.0).min(1.0);
+                        p.line_segment([a0, a0 + (a1 - a0) * k1], st);
+                        if tr > 0.5 {
+                            let k2 = (tr - 0.5) * 2.0;
+                            p.line_segment([a1, a1 + (a2 - a1) * k2], st);
+                        }
+                    }
+                    p.text(Pos2::new(r.left() + tam.y * 1.05, r.center().y), Align2::LEFT_CENTER, format!("NoName Studio se actualizó a la versión {v}"), FontId::proportional(13.5), Color32::from_gray(18));
+                });
+                ctx.request_repaint();
+            }
+        }
     }
 
     /// ¿Hay una versión nueva esperando? (para la bolita de la campana)
@@ -259,8 +417,24 @@ impl StudioApp {
                 }
             }
             EstadoAct::Bajando(n, f) => {
-                ui.label(format!("Bajando la versión {}…", n.version));
-                ui.add(egui::ProgressBar::new(f).show_percentage());
+                let tiempo = ui.input(|i| i.time);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+                    anillo(ui.painter(), r.center(), 30.0, f, tiempo, false);
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(format!("Bajando la versión {}…", n.version)).strong());
+                        let mb = |b: f64| b / 1_048_576.0;
+                        let txt = if n.tam > 0 {
+                            format!("{:.0} % · {:.1} de {:.1} MB", f * 100.0, mb(n.tam as f64 * f as f64), mb(n.tam as f64))
+                        } else {
+                            format!("{:.0} %", f * 100.0)
+                        };
+                        ui.label(RichText::new(txt).small().color(DIM));
+                    });
+                });
+                ui.ctx().request_repaint();
             }
             EstadoAct::Lista(n, destino) => {
                 #[cfg(not(target_os = "android"))]

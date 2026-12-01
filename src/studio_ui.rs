@@ -124,6 +124,8 @@ pub(super) struct Settings {
     pub act_manual: bool,
     /// última versión con la que se abrió la app (para mostrar sus novedades una vez)
     pub version_vista: String,
+    /// últimos instrumentos agregados (explorador de instrumentos, categoría «Recientes»)
+    pub inst_recientes: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -186,6 +188,7 @@ impl Default for Settings {
             act_omitida: String::new(),
             act_manual: false,
             version_vista: String::new(),
+            inst_recientes: vec![],
         }
     }
 }

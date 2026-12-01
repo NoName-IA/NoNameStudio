@@ -6,6 +6,15 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.1
+
+### Instrumentos
+- «Recientes» en el explorador de instrumentos: los últimos 8 que agregaste, arriba de todo.
+
+### Actualizaciones
+- Animación mientras se baja una versión nueva: un anillo con el avance (abajo a la derecha y en la ventana de actualización).
+- Al abrir la versión nueva aparece el aviso «NoName Studio se actualizó a la versión …».
+
 ## 1.2.0
 
 ### Instrumentos

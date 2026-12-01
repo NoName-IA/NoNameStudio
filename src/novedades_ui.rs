@@ -42,6 +42,10 @@ impl StudioApp {
         if self.settings.version_vista == actual {
             return;
         }
+        // venía de otra versión: aviso animado «Se actualizó a …»
+        if !self.settings.version_vista.is_empty() {
+            self.actualiz.recien = Some((actual.to_string(), -1.0));
+        }
         // en la primera instalación va el tutorial, no las novedades
         if self.settings.tutorial_done && versiones().iter().any(|v| v.numero == actual) {
             self.open_win(Win::Novedades);
