@@ -1,10 +1,12 @@
 //! NoName Studio — estudio de producción musical nativo (Windows y Android).
+pub mod actualizar;
 pub mod analisis;
 pub mod recrear;
 pub mod app;
 #[cfg(windows)]
 pub mod asociacion;
 pub mod audio;
+pub mod banco;
 pub mod dsp;
 pub mod efectos;
 pub mod engine;

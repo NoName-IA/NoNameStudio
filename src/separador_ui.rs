@@ -39,6 +39,8 @@ os.makedirs(salida, exist_ok=True)
 os.makedirs(modelos, exist_ok=True)
 try:
     from audio_separator.separator import Separator
+    # sin ffmpeg: las pistas se escriben con soundfile (WAV)
+    Separator.check_ffmpeg_installed = lambda self: None
 except Exception as e:
     print("ERROR No se pudo cargar audio-separator: %s" % e, flush=True)
     sys.exit(2)
@@ -53,7 +55,7 @@ def tipo(f):
 def correr(modelo, archivo, etapa, total, texto):
     partes = 4 if modelo == "htdemucs_ft.yaml" else 1
     print("ETAPA %d %d %d %s" % (etapa, total, partes, texto), flush=True)
-    sep = Separator(log_level=logging.WARNING, model_file_dir=modelos, output_dir=salida, output_format="WAV")
+    sep = Separator(log_level=logging.WARNING, model_file_dir=modelos, output_dir=salida, output_format="WAV", use_soundfile=True)
     sep.load_model(model_filename=modelo)
     res = {}
     for f in sep.separate(archivo):
@@ -92,6 +94,93 @@ except Exception as e:
     sys.exit(1)
 "#;
 
+/// Script de Python que lee las notas de las pistas con Basic Pitch (Spotify), con onnxruntime.
+const SCRIPT_NOTAS: &str = r#"
+import sys, os, logging, warnings
+warnings.filterwarnings("ignore")
+logging.disable(logging.WARNING)
+if os.name == "nt":
+    import threading, ctypes
+    def vigilar(pid):
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x00100000, False, pid)
+        if not h:
+            os._exit(3)
+        k.WaitForSingleObject(h, 0xFFFFFFFF)
+        os._exit(3)
+    threading.Thread(target=vigilar, args=(int(sys.argv[1]),), daemon=True).start()
+try:
+    from basic_pitch.inference import predict, Model
+    from basic_pitch import FilenameSuffix, build_icassp_2022_model_path
+    modelo = Model(build_icassp_2022_model_path(FilenameSuffix.onnx))
+except Exception as e:
+    print("ERROR %s" % e, flush=True)
+    sys.exit(2)
+for par in sys.argv[2:]:
+    tipo, ruta = par.split("=", 1)
+    print("ETAPA %s" % tipo, flush=True)
+    try:
+        if tipo == "vocals":
+            _, _, notas = predict(ruta, modelo, minimum_frequency=70.0, maximum_frequency=1200.0)
+        else:
+            _, _, notas = predict(ruta, modelo)
+    except Exception as e:
+        print("FALLO %s %s" % (tipo, e), flush=True)
+        continue
+    for n in notas:
+        print("N %s %.4f %.4f %d %.3f" % (tipo, n[0], n[1], int(n[2]), float(n[3])), flush=True)
+print("LISTO", flush=True)
+"#;
+
+/// Lee las notas de las pistas con Basic Pitch. Devuelve las notas por tipo de pista.
+#[cfg(not(target_os = "android"))]
+fn leer_notas_ia(datos: &Path, pistas: &[(&str, &Buf)], t: &Trabajo) -> Vec<(String, recrear::NotasIa)> {
+    let carpeta = datos.join("separador");
+    let _ = std::fs::create_dir_all(&carpeta);
+    let script = carpeta.join("notas.py");
+    if std::fs::write(&script, SCRIPT_NOTAS).is_err() {
+        return vec![];
+    }
+    let mut c = python();
+    c.arg("-u").arg(&script).arg(std::process::id().to_string());
+    for (tipo, b) in pistas {
+        let ruta = carpeta.join(format!("notas_{tipo}.wav"));
+        if media::write_wav(&ruta, b).is_ok() {
+            c.arg(format!("{tipo}={}", ruta.display()));
+        }
+    }
+    let Ok(mut hijo) = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else { return vec![] };
+    let Some(out) = hijo.stdout.take() else { return vec![] };
+    let mut notas: Vec<(String, recrear::NotasIa)> = vec![];
+    let total = pistas.len().max(1) as u32;
+    let mut hechas = 0u32;
+    for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+        if t.cancelar.load(Ordering::Relaxed) {
+            let _ = hijo.kill();
+            break;
+        }
+        if let Some(tipo) = l.strip_prefix("ETAPA ") {
+            if let Ok(mut e) = t.etapa.lock() {
+                *e = format!("Leyendo las notas con IA (Basic Pitch): {}…", nombre_pista(tipo).to_lowercase());
+            }
+            t.progreso.store(hechas * 1000 / total, Ordering::Relaxed);
+            hechas += 1;
+        } else if let Some(r) = l.strip_prefix("N ") {
+            let v: Vec<&str> = r.split(' ').collect();
+            if v.len() == 5 {
+                if let (Ok(a), Ok(b), Ok(m), Ok(f)) = (v[1].parse::<f32>(), v[2].parse::<f32>(), v[3].parse::<u8>(), v[4].parse::<f32>()) {
+                    match notas.iter_mut().find(|n| n.0 == v[0]) {
+                        Some(n) => n.1.push((a, b, m, f)),
+                        None => notas.push((v[0].to_string(), vec![(a, b, m, f)])),
+                    }
+                }
+            }
+        }
+    }
+    let _ = hijo.wait();
+    notas
+}
+
 /// Nombre en español de cada pista.
 fn nombre_pista(t: &str) -> &'static str {
     match t {
@@ -121,6 +210,10 @@ pub(super) struct Separado {
     /// pistas casi en silencio que se saltaron
     pub vacias: Vec<String>,
     pub recreacion: Option<Recreacion>,
+    /// sonidos sacados de la canción: (bombo, caja, hihat o bajo; archivo guardado; audio)
+    pub muestras: Vec<(String, String, Buf)>,
+    /// ¿las notas las leyó la IA?
+    pub notas_ia: bool,
     pub motor: String,
 }
 
@@ -146,6 +239,10 @@ pub(super) struct Separador {
     pub instrumentos: bool,
     /// 0 = revisando, 1 = instalado, 2 = falta audio-separator, 3 = no hay Python
     pub ia: Arc<AtomicU8>,
+    /// lector de notas con IA (Basic Pitch): 0 = revisando, 1 = instalado, 2 = falta
+    pub notas: Arc<AtomicU8>,
+    /// leer las notas con IA al recrear
+    pub usar_notas: bool,
     pub revisado: bool,
     pub trabajo: Option<Trabajo>,
     /// instalación en marcha: última línea y si terminó (Some(true) = bien)
@@ -164,6 +261,8 @@ impl Default for Separador {
             recrear: true,
             instrumentos: true,
             ia: Arc::new(AtomicU8::new(0)),
+            notas: Arc::new(AtomicU8::new(0)),
+            usar_notas: true,
             revisado: false,
             trabajo: None,
             instalando: None,
@@ -172,10 +271,29 @@ impl Default for Separador {
     }
 }
 
-/// Comando de Python sin ventana negra.
+/// Motor de separación que viene con la app (carpeta `motor` junto al .exe, con Python portátil y los
+/// modelos). Al probar desde `target\debug` se busca en la carpeta del proyecto.
+#[cfg(not(target_os = "android"))]
+pub(super) fn motor_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [dir.join("motor"), dir.join("..").join("..").join("motor"), dir.join("..").join("..").join("..").join("motor")]
+        .into_iter()
+        .find(|m| m.join("python").join("python.exe").is_file())
+}
+
+/// Comando de Python sin ventana negra: el del motor de la app si está; si no, el del sistema.
 #[cfg(not(target_os = "android"))]
 fn python() -> std::process::Command {
-    let mut c = std::process::Command::new("python");
+    let mut c = match motor_dir() {
+        Some(m) => {
+            let mut c = std::process::Command::new(m.join("python").join("python.exe"));
+            // solo sus propios paquetes (nada del Python que la PC tenga instalado)
+            c.arg("-s").env("PYTHONNOUSERSITE", "1").env_remove("PYTHONPATH").env_remove("PYTHONHOME");
+            c
+        }
+        None => std::process::Command::new("python"),
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -191,20 +309,7 @@ fn rms_db(b: &Buf) -> f32 {
     20.0 * r.max(1e-9).log10()
 }
 
-/// Suma varias pistas (para la armonía o el instrumental).
-fn sumar(bufs: &[&Buf]) -> Option<Buf> {
-    let primero = bufs.first()?;
-    let mut data = vec![0f32; bufs.iter().map(|b| b.data.len()).max().unwrap_or(0)];
-    for b in bufs {
-        if b.ch != primero.ch {
-            continue;
-        }
-        for (a, v) in data.iter_mut().zip(&b.data) {
-            *a += v;
-        }
-    }
-    Some(Buf { ch: primero.ch, sr: primero.sr, data })
-}
+use recrear::sumar;
 
 /// Corre la separación con IA. Devuelve (tipo, ruta) de cada pista.
 #[cfg(not(target_os = "android"))]
@@ -218,6 +323,7 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
     // los modelos pesan más de 1 GB: van en la carpeta local (no en la que se sincroniza con el perfil)
     let modelos = std::env::var("NN_MODELOS")
         .map(PathBuf::from)
+        .or_else(|_| motor_dir().map(|m| m.join("modelos")).ok_or(()))
         .or_else(|_| std::env::var("LOCALAPPDATA").map(|l| PathBuf::from(l).join("NoName Studio").join("modelos")))
         .unwrap_or_else(|_| datos.join("modelos"));
     let mut hijo = python()
@@ -364,8 +470,12 @@ impl StudioApp {
         {
             let ia = self.separador.ia.clone();
             ia.store(0, Ordering::Relaxed);
+            let notas = self.separador.notas.clone();
+            notas.store(0, Ordering::Relaxed);
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
+                let r = python().args(["-c", "import importlib.util as u,sys;sys.exit(0 if u.find_spec('basic_pitch') and u.find_spec('onnxruntime') else 1)"]).status();
+                notas.store(if r.is_ok_and(|s| s.success()) { 1 } else { 2 }, Ordering::Relaxed);
                 let r = python().args(["-c", "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('audio_separator') else 1)"]).status();
                 ia.store(
                     match r {
@@ -381,34 +491,50 @@ impl StudioApp {
             });
         }
         #[cfg(target_os = "android")]
-        self.separador.ia.store(3, Ordering::Relaxed);
+        {
+            self.separador.ia.store(3, Ordering::Relaxed);
+            self.separador.notas.store(2, Ordering::Relaxed);
+        }
     }
 
     /// Instala audio-separator con pip (lo pide el usuario con el botón).
     #[cfg(not(target_os = "android"))]
-    fn separador_instalar(&mut self) {
+    fn separador_instalar(&mut self, solo_notas: bool) {
         let linea = Arc::new(Mutex::new("Empezando…".to_string()));
         let fin = Arc::new(Mutex::new(None));
         self.separador.instalando = Some((linea.clone(), fin.clone()));
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let hijo = python().args(["-m", "pip", "install", "audio-separator[cpu]", "audioread"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
-            let ok = match hijo {
-                Ok(mut h) => {
-                    if let Some(out) = h.stdout.take() {
-                        for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                            if let Ok(mut x) = linea.lock() {
-                                *x = l.chars().take(90).collect();
-                            }
-                            if let Some(c) = &ctx {
-                                c.request_repaint();
+            // Basic Pitch pide versiones viejas de numpy y tensorflow: se instala sin ellas y corre con onnxruntime
+            let mut pasos: Vec<Vec<&str>> = vec![];
+            if !solo_notas {
+                pasos.push(vec!["-m", "pip", "install", "audio-separator[cpu]", "audioread"]);
+            }
+            pasos.push(vec!["-m", "pip", "install", "onnxruntime", "pretty_midi", "mir_eval", "resampy", "librosa", "scikit-learn"]);
+            pasos.push(vec!["-m", "pip", "install", "--no-deps", "basic-pitch"]);
+            let mut ok = true;
+            for args in pasos {
+                let hijo = python().args(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
+                ok &= match hijo {
+                    Ok(mut h) => {
+                        if let Some(out) = h.stdout.take() {
+                            for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                                if let Ok(mut x) = linea.lock() {
+                                    *x = l.chars().take(90).collect();
+                                }
+                                if let Some(c) = &ctx {
+                                    c.request_repaint();
+                                }
                             }
                         }
+                        h.wait().map(|s| s.success()).unwrap_or(false)
                     }
-                    h.wait().map(|s| s.success()).unwrap_or(false)
+                    Err(_) => false,
+                };
+                if !ok {
+                    break;
                 }
-                Err(_) => false,
-            };
+            }
             if let Ok(mut f) = fin.lock() {
                 *f = Some(ok);
             }
@@ -435,10 +561,11 @@ impl StudioApp {
         self.separador.trabajo = Some(t);
         self.separador.resumen = None;
         let (calidad, pistas, recrear) = (self.separador.calidad, self.separador.pistas, self.separador.recrear);
+        let notas_ia = recrear && self.separador.instrumentos && self.separador.usar_notas && self.separador.notas.load(Ordering::Relaxed) == 1;
         let tx = self.file_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let r = separar_todo(&datos, &ruta, calidad, pistas, recrear, &hilo);
+            let r = separar_todo(&datos, &ruta, calidad, pistas, recrear, notas_ia, &hilo);
             let _ = tx.send(FileMsg::Separado(r));
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -507,11 +634,19 @@ impl StudioApp {
             resumen.pistas.push(track);
             track += 1;
         }
+        // sonidos sacados de la canción
+        let mut sonidos: Vec<(String, String)> = vec![];
+        for (tp, archivo, buf) in s.muestras.into_iter() {
+            self.registrar(&archivo, buf);
+            sonidos.push((tp, archivo));
+        }
         // recreación con los instrumentos del estudio
+        let mut instrumentos = String::new();
         if alinear && self.separador.instrumentos {
             if let Some(rec) = &s.recreacion {
                 let t = track;
-                if self.recreacion_a_patron(rec, t) {
+                instrumentos = rec.partes.iter().filter(|p| !(p.tipo == "bass" && sonidos.iter().any(|x| x.0 == "bajo"))).map(|p| crate::banco::nombre(p.prog)).collect::<Vec<_>>().join(", ");
+                if self.recreacion_a_patron(rec, t, &sonidos) {
                     self.p.pista_mut(t as usize).mute = true;
                     resumen.recreacion = Some(t);
                 }
@@ -519,13 +654,15 @@ impl StudioApp {
         }
         let acordes = s.recreacion.as_ref().map(|r| r.nombres_acordes.iter().take(8).cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         resumen.texto = format!(
-            "«{}» separada con {}: {} pistas{}{}{}",
+            "«{}» separada con {}: {} pistas{}{}{}{}{}",
             s.cancion,
             s.motor,
             resumen.pistas.len(),
             extra,
             if s.vacias.is_empty() { String::new() } else { format!(" · sin sonido (no se pusieron): {}", s.vacias.join(", ")) },
-            if acordes.is_empty() { String::new() } else { format!(" · acordes: {acordes}…") }
+            if acordes.is_empty() { String::new() } else { format!(" · acordes: {acordes}…") },
+            if sonidos.is_empty() { String::new() } else { format!(" · sonidos sacados de la canción: {}", sonidos.iter().map(|x| match x.0.as_str() { "bombo" => "bombo", "caja" => "caja", "hihat" => "hi-hat", _ => "bajo" }).collect::<Vec<_>>().join(", ")) },
+            if instrumentos.is_empty() { String::new() } else { format!(" · instrumentos: {instrumentos}{}", if s.notas_ia { " (notas leídas con IA)" } else { "" }) }
         );
         self.msg = resumen.texto.clone();
         self.separador.resumen = Some(resumen);
@@ -534,44 +671,89 @@ impl StudioApp {
         self.send();
     }
 
-    /// Arma el patrón «Recreación» (batería, bajo, acordes y melodía) en la pista `t`. false si no había nada.
-    fn recreacion_a_patron(&mut self, rec: &Recreacion, t: u32) -> bool {
-        if rec.bombo.iter().chain(&rec.caja).chain(&rec.hihat).all(|v| *v == 0.0) && rec.bajo.is_empty() && rec.acordes.is_empty() && rec.melodia.is_empty() {
+    /// Arma el patrón «Recreación» en la pista `t`: la batería y el bajo con los sonidos sacados de la
+    /// canción (`sonidos`: tipo y archivo) y cada parte con su instrumento de NN Banco. false si no había nada.
+    fn recreacion_a_patron(&mut self, rec: &Recreacion, t: u32, sonidos: &[(String, String)]) -> bool {
+        if rec.bombo.iter().chain(&rec.caja).chain(&rec.hihat).all(|v| *v == 0.0) && rec.partes.iter().all(|p| p.notas.is_empty()) {
             return false;
         }
+        crate::banco::cargar_de_fondo();
         let pid = self.p.new_id();
         let bars = (rec.pasos / 16).max(1);
         let mut pat = Pattern { id: pid, name: "Recreación".into(), bars, color: [255, 160, 60], steps: Default::default(), notes: Default::default(), audio: Default::default() };
-        let mut canal = |app: &mut StudioApp, inst: Inst, nombre: &str| -> Option<u32> {
+        let sonido = |tp: &str| sonidos.iter().find(|x| x.0 == tp).map(|x| x.1.clone());
+        let canal = |app: &mut StudioApp, c: Channel| -> Option<u32> {
             if app.p.channels.len() >= crate::engine::MAX_CH {
                 return None;
             }
-            let id = app.p.new_id();
-            let mut c = Channel::new(id, inst);
-            c.name = nombre.to_string();
+            let id = c.id;
             app.p.channels.push(c);
             Some(id)
         };
         let n = (bars * 16) as usize;
-        for (golpes, inst, nombre) in [(&rec.bombo, Inst::Kick, "Bombo (recreado)"), (&rec.caja, Inst::Snare, "Caja (recreada)"), (&rec.hihat, Inst::Hat, "Hi-hat (recreado)")] {
-            if golpes.iter().any(|v| *v > 0.0) {
-                if let Some(id) = canal(self, inst, nombre) {
-                    let mut v = golpes.clone();
-                    v.resize(n, 0.0);
-                    pat.steps.insert(id, v);
+        for (golpes, tp, inst, nombre) in [(&rec.bombo, "bombo", Inst::Kick, "Bombo"), (&rec.caja, "caja", Inst::Snare, "Caja"), (&rec.hihat, "hihat", Inst::Hat, "Hi-hat")] {
+            if !golpes.iter().any(|v| *v > 0.0) {
+                continue;
+            }
+            let id = self.p.new_id();
+            let c = match sonido(tp) {
+                // el golpe de la canción en NN Sampler
+                Some(f) => {
+                    let mut c = Channel::new(id, Inst::Sampler);
+                    c.name = format!("{nombre} (de la canción)");
+                    c.smp.file = f;
+                    c.smp.oneshot = true;
+                    c
                 }
+                None => {
+                    let mut c = Channel::new(id, inst);
+                    c.name = format!("{nombre} (recreado)");
+                    c
+                }
+            };
+            if let Some(id) = canal(self, c) {
+                let mut v = golpes.clone();
+                v.resize(n, 0.0);
+                pat.steps.insert(id, v);
             }
         }
-        for (notas, inst, nombre) in [(&rec.bajo, Inst::Bass, "Bajo (recreado)"), (&rec.acordes, Inst::Rhodes, "Acordes (recreados)"), (&rec.melodia, Inst::Bell, "Melodía de la voz")] {
-            if !notas.is_empty() {
-                if let Some(id) = canal(self, inst, nombre) {
-                    pat.notes.insert(id, notas.iter().filter(|x| (x.s as usize) < n).map(|x| Note { s: x.s, l: x.l.min(n as u32 - x.s).max(1), m: x.m, v: x.v, o: 0.0 }).collect());
+        for parte in &rec.partes {
+            if parte.notas.is_empty() {
+                continue;
+            }
+            let id = self.p.new_id();
+            let bajo = if parte.tipo == "bass" { sonido("bajo") } else { None };
+            let c = match (bajo, rec.muestras.bajo.as_ref()) {
+                // el bajo (o el 808) de la canción, afinado para tocar cualquier nota
+                (Some(f), Some(m)) => {
+                    let mut c = Channel::new(id, Inst::Sampler);
+                    c.name = "Bajo (de la canción)".into();
+                    let raiz = m.raiz.round().clamp(0.0, 127.0);
+                    c.smp.file = f;
+                    c.smp.root = raiz as u8;
+                    c.tune = raiz - m.raiz;
+                    c.smp.oneshot = false;
+                    c.smp.attack = 0.002;
+                    c.smp.release = 0.06;
+                    c
                 }
+                _ => {
+                    let mut c = Channel::new(id, Inst::Banco);
+                    c.name = parte.nombre.clone();
+                    c.gm = parte.prog;
+                    c.vol = parte.vol;
+                    // un poco de sala (sale seco del banco)
+                    c.rev = 0.12;
+                    c
+                }
+            };
+            if let Some(id) = canal(self, c) {
+                pat.notes.insert(id, parte.notas.iter().filter(|x| (x.s as usize) < n).map(|x| Note { s: x.s, l: x.l.min(n as u32 - x.s).max(1), m: x.m, v: x.v, o: 0.0 }).collect());
             }
         }
         // los canales de batería que no tocan en este patrón quedan con pasos vacíos
         for c in &self.p.channels {
-            if c.inst.is_drum() && !pat.steps.contains_key(&c.id) {
+            if c.inst.uses_steps() && !pat.steps.contains_key(&c.id) {
                 pat.steps.insert(c.id, vec![0.0; n]);
             }
         }
@@ -658,11 +840,12 @@ impl StudioApp {
         let opciones: [(&str, &str); 4] = [
             ("Máxima", "Voz con Mel-Band RoFormer y los instrumentos con Demucs afinado (htdemucs_ft): lo más limpio, pero lo más lento"),
             ("Alta", "Voz con Mel-Band RoFormer y los instrumentos con Demucs: casi igual de limpia y tarda la mitad"),
-            ("Rápida", "Un solo paso de Demucs: la voz queda un poco menos limpia"),
+            ("Rápida", ""),
             ("Clásica", "Sin inteligencia artificial: al instante, pero con más mezcla entre pistas"),
         ];
         ui.horizontal_wrapped(|ui| {
-            for (i, (n, a)) in opciones.iter().enumerate() {
+            // solo tres motores: Máxima, Alta y Clásica
+            for (i, (n, a)) in opciones.iter().enumerate().filter(|(i, _)| *i != 2) {
                 let disponible = i == 3 || (ia == 1 && !movil);
                 let r = ui.add_enabled(disponible, egui::Button::selectable(self.separador.calidad == i as u8, *n).min_size(Vec2::new(0.0, alto))).on_hover_text(*a);
                 if r.clicked() {
@@ -670,12 +853,16 @@ impl StudioApp {
                 }
             }
         });
-        if self.separador.calidad < 3 && ia != 1 {
+        if self.separador.calidad == 2 {
+            self.separador.calidad = 1;
+        }
+        // sin IA (no instalada): Clásica; mientras se revisa, se deja lo elegido
+        if self.separador.calidad < 3 && ia >= 2 {
             self.separador.calidad = 3;
         }
         if let Some(d) = self.separador.duracion {
             let min = (d * VECES[self.separador.calidad as usize] / 60.0).ceil().max(1.0);
-            let txt = if self.separador.calidad == 3 { "Tarda unos segundos.".to_string() } else { format!("Para esta canción ({}:{:02}): unos {min:.0} minutos (la primera vez, más: baja el modelo).", d as u32 / 60, d as u32 % 60) };
+            let txt = if self.separador.calidad == 3 { "Tarda unos segundos.".to_string() } else { format!("Para esta canción ({}:{:02}): unos {min:.0} minutos.", d as u32 / 60, d as u32 % 60) };
             ui.label(RichText::new(txt).small().color(DIM));
         }
         #[cfg(not(target_os = "android"))]
@@ -704,7 +891,7 @@ impl StudioApp {
                         }
                     }
                 } else if ia == 2 && ui.add(egui::Button::new("Instalar el separador con IA (baja unos 300 MB de Internet)").min_size(Vec2::new(0.0, alto))).clicked() {
-                    self.separador_instalar();
+                    self.separador_instalar(false);
                 }
             }
         }
@@ -724,7 +911,20 @@ impl StudioApp {
         ui.add_space(6.0);
         ui.checkbox(&mut self.separador.recrear, "Recrear la canción en el proyecto").on_hover_text("Toma el tempo exacto y la tonalidad de la canción y deja cada pista alineada al compás");
         ui.add_enabled_ui(self.separador.recrear, |ui| {
-            ui.checkbox(&mut self.separador.instrumentos, "Tocarla también con los instrumentos del estudio").on_hover_text("Arma un patrón «Recreación» con la batería en pasos, el bajo, los acordes y la melodía de la voz como notas que puedes editar");
+            ui.checkbox(&mut self.separador.instrumentos, "Tocarla también con los instrumentos del estudio").on_hover_text("Arma un patrón «Recreación»: la batería y el bajo con sus mismos sonidos sacados de la canción, y cada pista con el instrumento de NN Banco que más se parece, todo editable");
+            #[cfg(not(target_os = "android"))]
+            ui.add_enabled_ui(self.separador.instrumentos, |ui| match self.separador.notas.load(Ordering::Relaxed) {
+                1 => {
+                    ui.checkbox(&mut self.separador.usar_notas, "Leer las notas reales con IA (Basic Pitch)").on_hover_text("Lee las notas de cada pista (también acordes y varias notas a la vez) en vez de adivinar los acordes. Tarda unos segundos más.");
+                }
+                0 => {}
+                _ => {
+                    ui.label(RichText::new("Para leer las notas reales de cada pista hace falta Basic Pitch (lector de notas con IA).").small().color(DIM));
+                    if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Instalar el lector de notas (unos 60 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
+                        self.separador_instalar(true);
+                    }
+                }
+            });
         });
         ui.add_space(8.0);
         let hay = self.separador.archivo.is_some() || self.separador.clip.is_some();
@@ -757,7 +957,8 @@ impl StudioApp {
 }
 
 /// Todo el trabajo pesado (en otro hilo).
-fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: bool, t: &Trabajo) -> Result<Separado, String> {
+#[allow(unused_variables)]
+fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: bool, notas_ia: bool, t: &Trabajo) -> Result<Separado, String> {
     let set = |txt: &str| {
         if let Ok(mut e) = t.etapa.lock() {
             *e = txt.to_string();
@@ -819,12 +1020,24 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
         !vacia
     });
     // recreación
+    let mut leidas: Vec<(String, recrear::NotasIa)> = vec![];
+    #[cfg(not(target_os = "android"))]
+    if recrear && notas_ia {
+        let con_notas: Vec<(&str, &Buf)> = crudas.iter().filter(|c| matches!(c.0.as_str(), "vocals" | "guitar" | "piano" | "other" | "instrumental")).map(|c| (c.0.as_str(), &c.1)).collect();
+        leidas = leer_notas_ia(datos, &con_notas, t);
+        if t.cancelar.load(Ordering::Relaxed) {
+            return Err("cancelado".into());
+        }
+    }
     let recreacion = if recrear {
-        set("Escuchando el tempo, los acordes y las notas para recrear la canción…");
-        let buscar = |tp: &str| crudas.iter().find(|c| c.0 == tp).map(|c| &c.1);
-        let armonia_v: Vec<&Buf> = crudas.iter().filter(|c| matches!(c.0.as_str(), "other" | "guitar" | "piano" | "instrumental")).map(|c| &c.1).collect();
-        let armonia = sumar(&armonia_v);
-        recrear::recrear(&mezcla, buscar("vocals"), buscar("drums"), buscar("bass"), armonia.as_ref())
+        set("Escuchando el tempo y las notas, y eligiendo los instrumentos que más se parecen…");
+        let bateria = crudas.iter().find(|c| c.0 == "drums").map(|c| &c.1);
+        let fuentes: Vec<recrear::Fuente> = crudas
+            .iter()
+            .filter(|c| c.0 != "drums")
+            .map(|c| recrear::Fuente { tipo: c.0.as_str(), audio: &c.1, notas_ia: leidas.iter().find(|l| l.0 == c.0).map(|l| &l.1) })
+            .collect();
+        recrear::recrear(&mezcla, bateria, &fuentes)
     } else {
         None
     };
@@ -838,5 +1051,17 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
         media::write_wav(&dir.join(&name), &b).map_err(|e| e.to_string())?;
         pistas_out.push((tp, name, b));
     }
-    Ok(Separado { cancion, pistas: pistas_out, vacias, recreacion, motor: motor.to_string() })
+    // los sonidos sacados de la canción (bombo, caja, hi-hat y bajo) también quedan como archivos
+    let mut muestras = vec![];
+    if let Some(r) = &recreacion {
+        for (tp, m, nombre) in [("bombo", &r.muestras.bombo, "Bombo"), ("caja", &r.muestras.caja, "Caja"), ("hihat", &r.muestras.hihat, "Hi-hat"), ("bajo", &r.muestras.bajo, "Bajo")] {
+            let Some(m) = m else { continue };
+            let b = Buf { ch: 1, sr: m.sr, data: m.audio.clone() };
+            let name = super::herramientas_ui::nombre_libre(&dir, &format!("{cancion} - {nombre} (sonido)"));
+            if media::write_wav(&dir.join(&name), &b).is_ok() {
+                muestras.push((tp.to_string(), name, b));
+            }
+        }
+    }
+    Ok(Separado { cancion, pistas: pistas_out, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string() })
 }

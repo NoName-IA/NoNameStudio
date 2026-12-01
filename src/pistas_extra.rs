@@ -21,7 +21,7 @@ const TIPOS: [(TipoPista, &str, &str); 7] = [
     (TipoPista::Voz, "Voz / audio", "Graba con el micrófono (con NN Tune y efectos de voz)"),
     (TipoPista::Guitarra, "Guitarra", "Conecta la guitarra y tócala con amplificador y pedales"),
     (TipoPista::Bajo, "Bajo", "Conecta el bajo y tócalo con su amplificador"),
-    (TipoPista::Instrumento, "Instrumento virtual", "Sintetizador NN Wave: tócalo con el teclado o el piano roll"),
+    (TipoPista::Instrumento, "Instrumento", "Pianos, guitarras, cuerdas, sintes, batería… elige y escucha"),
     (TipoPista::Ritmos, "Caja de ritmos", "Bombo, caja y charles en la rejilla de pasos"),
     (TipoPista::Sampler, "Sampler", "Convierte cualquier sonido en un instrumento"),
     (TipoPista::Vacia, "Pista vacía", "Un carril libre en la playlist"),
@@ -54,7 +54,11 @@ impl StudioApp {
             });
         });
         if let Some(t) = elegido {
-            self.nueva_pista(t);
+            if t == TipoPista::Instrumento {
+                self.abrir_instrumentos(ParaQue::Pista);
+            } else {
+                self.nueva_pista(t);
+            }
             cerrar = true;
         }
         let fuera = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area.response.rect.contains(p));

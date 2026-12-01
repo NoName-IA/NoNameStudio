@@ -52,6 +52,14 @@ mod pistas_extra;
 mod utilidades_ui;
 #[path = "roll_pc.rs"]
 mod roll_pc;
+#[path = "banco_ui.rs"]
+mod banco_ui;
+#[path = "actualizar_ui.rs"]
+mod actualizar_ui;
+use actualizar_ui::Actualiz;
+#[path = "instrumentos_ui.rs"]
+mod instrumentos_ui;
+use instrumentos_ui::{NavInst, ParaQue};
 #[path = "roll_lateral.rs"]
 mod roll_lateral;
 #[path = "vistas_ui.rs"]
@@ -166,7 +174,6 @@ pub struct StudioApp {
     tool: usize,
     note_len: u32,
     note_vel: f32,
-    add_inst: Inst,
     open_set: HashSet<u32>,
     roll_drag: Option<RollDrag>,
     roll_velocity_drag: Option<(u32, u32, usize, f32, f32)>,
@@ -392,6 +399,10 @@ pub struct StudioApp {
     paleta: Paleta,
     rack_arrastre: ArrastreRack,
     separador: Separador,
+    /// explorador de instrumentos
+    nav_inst: NavInst,
+    /// actualizaciones desde GitHub
+    actualiz: Actualiz,
     /// filas del Channel Rack de este cuadro (canal, rectángulo) para ordenar arrastrando
     rack_filas: Vec<(u32, Rect)>,
     vista_por_tecla: bool,
@@ -499,7 +510,6 @@ impl StudioApp {
             tool: 0,
             note_len: 4,
             note_vel: 0.8,
-            add_inst: Inst::Kick,
             open_set: HashSet::new(),
             roll_drag: None,
             roll_velocity_drag: None,
@@ -664,6 +674,8 @@ impl StudioApp {
             paleta: Paleta::default(),
             rack_arrastre: ArrastreRack::default(),
             separador: Separador::default(),
+            nav_inst: NavInst::default(),
+            actualiz: Actualiz::default(),
             rack_filas: vec![],
             vista_por_tecla: false,
             roll_lateral: true,
@@ -1737,6 +1749,10 @@ impl StudioApp {
                 ui.close();
                 self.guardar(true);
             }
+            if ui.button("Buscar actualización…").on_hover_text("Mira en GitHub si hay una versión nueva de NoName Studio y la instala").clicked() {
+                ui.close();
+                self.buscar_actualizacion(true);
+            }
             ui.separator();
             if ui.add_enabled(self.job.is_none(), egui::Button::new(format!("Exportar WAV ({} bits)", self.settings.wav_bits))).clicked() {
                 ui.close();
@@ -2000,26 +2016,8 @@ impl StudioApp {
                     }
                     self.send();
                 }
-                ui.label(RichText::new("AGREGAR CANAL").small().color(DIM));
-                egui::ComboBox::from_id_salt("addinst").width(110.0).selected_text(self.add_inst.name()).show_ui(ui, |ui| {
-                    for i in Inst::ALL {
-                        ui.selectable_value(&mut self.add_inst, i, i.name());
-                    }
-                    #[cfg(windows)]
-                    ui.selectable_value(&mut self.add_inst, Inst::Plugin, "Instrumento plugin (CLAP)");
-                });
-                if ui.button("+ Canal").clicked() && self.p.channels.len() < crate::engine::MAX_CH {
-                    self.snap();
-                    let id = self.p.new_id();
-                    self.p.channels.push(Channel::new(id, self.add_inst));
-                    self.sel_ch = id;
-                    self.msg = format!("Canal «{}» agregado.", self.add_inst.name());
-                    self.send();
-                    match self.add_inst {
-                        Inst::Sampler => self.open_win(Win::Sampler(id)),
-                        Inst::Plugin => self.open_win(Win::Inserts(id)),
-                        _ => {}
-                    }
+                if ui.add_enabled(self.p.channels.len() < crate::engine::MAX_CH, egui::Button::new(RichText::new("+ Instrumento").strong())).on_hover_text("Elegir un instrumento: batería, pianos, guitarras, cuerdas, sintes… (NN Banco) y los del estudio").clicked() {
+                    self.abrir_instrumentos(ParaQue::Canal);
                 }
                 self.rack_boton_reiniciar(ui);
                 if self.settings.ayudas {
@@ -2324,6 +2322,9 @@ impl StudioApp {
             }
             if c.inst == Inst::Sampler && ui.button("NN Sampler").on_hover_text("Sample, cortes, tono y tempo").clicked() {
                 self.alternar_win(Win::Sampler(id));
+            }
+            if c.inst == Inst::Banco {
+                self.banco_boton(ui, id);
             }
             if c.inst == Inst::Plugin && ui.button("Plugin").on_hover_text("Elegir y abrir el instrumento CLAP").clicked() {
                 self.alternar_win(Win::Inserts(id));
@@ -3538,6 +3539,7 @@ impl eframe::App for StudioApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
         self.poll_export();
+        self.actualizacion_paso();
         self.poll_tune();
         self.autosave();
         self.files_poll();

@@ -118,6 +118,8 @@ pub(super) struct Settings {
     pub midi_map: Vec<(u8, AutoTarget)>,
     /// el zoom de la Playlist y el del Piano Roll se mueven juntos
     pub zoom_vinculado: bool,
+    /// versión nueva que dejaste para después («Ahora no»): no se vuelve a avisar al abrir
+    pub act_omitida: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -177,6 +179,7 @@ impl Default for Settings {
             midi_overdub: true,
             midi_map: vec![],
             zoom_vinculado: false,
+            act_omitida: String::new(),
         }
     }
 }
@@ -4072,7 +4075,7 @@ impl StudioApp {
         let before = arp;
         ui.menu_button(if arp.on { "Arpegiador (activo)" } else { "Arpegiador" }, |ui| desplazable(ui, |ui| {
             ui.checkbox(&mut arp.on, "Encendido");
-            egui::ComboBox::from_id_salt("arpm").selected_text(ARP_MODES[arp.mode as usize % ARP_MODES.len()]).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("arpm").width(110.0).selected_text(ARP_MODES[arp.mode as usize % ARP_MODES.len()]).show_ui(ui, |ui| {
                 for (i, n) in ARP_MODES.iter().enumerate() {
                     ui.selectable_value(&mut arp.mode, i as u8, *n);
                 }

@@ -94,6 +94,7 @@ impl StudioApp {
             ui.close();
             self.open_win(Win::Teclas);
         }
+        #[cfg(not(target_os = "android"))]
         if ui.button("Separar y recrear una canción…").on_hover_text("Separa la voz, la batería, el bajo y lo demás con IA, y recrea la canción en el proyecto").clicked() {
             ui.close();
             self.abrir_separador(None);

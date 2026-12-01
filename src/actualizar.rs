@@ -1,0 +1,268 @@
+//! Actualizar la app sola desde las versiones publicadas en GitHub (Releases de NoName-IA/NoNameStudio).
+//! - PC: baja el NoNameStudio.exe nuevo junto al actual, los cambia de nombre (Windows deja renombrar
+//!   un .exe abierto) y abre el nuevo. El motor de separación (carpeta `motor`) no se toca.
+//! - Android: lo baja el sistema (DownloadManager, a Descargas) y abre el instalador: Android siempre
+//!   pide un toque en «Instalar» cuando la app no viene de la Play Store.
+use std::time::Duration;
+
+pub const REPO: &str = "NoName-IA/NoNameStudio";
+
+/// Una versión publicada más nueva que la instalada.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Nueva {
+    pub version: String,
+    pub notas: String,
+    pub url: String,
+    pub tam: u64,
+}
+
+pub fn version_actual() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn partes(v: &str) -> [u32; 3] {
+    let mut r = [0; 3];
+    for (i, p) in v.trim().trim_start_matches(['v', 'V']).split(['.', '-', '+']).take(3).enumerate() {
+        r[i] = p.trim().parse().unwrap_or(0);
+    }
+    r
+}
+
+/// ¿`a` es más nueva que `b`? (1.10.0 > 1.9.0)
+pub fn es_mas_nueva(a: &str, b: &str) -> bool {
+    partes(a) > partes(b)
+}
+
+fn agente(limite: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(limite).timeout_connect(Some(Duration::from_secs(15))).user_agent("NoNameStudio-actualizador").build().into()
+}
+
+fn texto_error(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(c) => format!("GitHub respondió {c}"),
+        ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => "sin conexión a Internet".into(),
+        ureq::Error::Timeout(_) => "Internet muy lento (se agotó el tiempo)".into(),
+        e => e.to_string(),
+    }
+}
+
+/// Mira en GitHub la última versión publicada. `Ok(None)` = ya tienes la última (o no hay ninguna).
+pub fn buscar() -> Result<Option<Nueva>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let txt = match agente(Some(Duration::from_secs(20))).get(&url).header("Accept", "application/vnd.github+json").call() {
+        Ok(mut r) => r.body_mut().read_to_string().map_err(|e| e.to_string())?,
+        // todavía no hay versiones publicadas
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(e) => return Err(texto_error(e)),
+    };
+    let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"].as_str().unwrap_or_default();
+    if !es_mas_nueva(tag, version_actual()) {
+        return Ok(None);
+    }
+    let ext = if cfg!(target_os = "android") { ".apk" } else { ".exe" };
+    let Some(a) = v["assets"].as_array().and_then(|l| {
+        l.iter().find(|a| a["name"].as_str().is_some_and(|n| {
+            let n = n.to_lowercase();
+            n.ends_with(ext) && !n.contains("setup")
+        }))
+    }) else {
+        // publicada sin el archivo para este aparato
+        return Ok(None);
+    };
+    Ok(Some(Nueva {
+        version: tag.trim_start_matches(['v', 'V']).to_string(),
+        notas: v["body"].as_str().unwrap_or_default().trim().to_string(),
+        url: a["browser_download_url"].as_str().unwrap_or_default().to_string(),
+        tam: a["size"].as_u64().unwrap_or(0),
+    }))
+}
+
+// ---------------------------------------------------------------- PC
+
+/// Borra lo que quedó de una actualización anterior (el .exe viejo).
+#[cfg(not(target_os = "android"))]
+pub fn limpiar() {
+    if let Ok(exe) = std::env::current_exe() {
+        let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        for x in ["viejo", "nuevo"] {
+            let _ = std::fs::remove_file(exe.with_file_name(format!("{stem}.{x}.exe")));
+        }
+    }
+}
+
+/// Baja el .exe nuevo junto al actual. `avance` recibe 0..1.
+#[cfg(not(target_os = "android"))]
+pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<std::path::PathBuf, String> {
+    use std::io::{Read, Write};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let nuevo = exe.with_file_name(format!("{stem}.nuevo.exe"));
+    let mut r = agente(None).get(&n.url).call().map_err(texto_error)?;
+    let total = r.body().content_length().unwrap_or(n.tam).max(1);
+    let mut lector = r.body_mut().with_config().limit(2_000_000_000).reader();
+    let mut f = std::fs::File::create(&nuevo).map_err(|e| format!("no se pudo escribir en la carpeta de la app: {e}"))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut hecho = 0u64;
+    loop {
+        let k = lector.read(&mut buf).map_err(|e| e.to_string())?;
+        if k == 0 {
+            break;
+        }
+        f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
+        hecho += k as u64;
+        avance((hecho as f32 / total as f32).min(1.0));
+    }
+    drop(f);
+    // que sea un programa de Windows completo
+    let mut cab = [0u8; 2];
+    let ok = std::fs::File::open(&nuevo).and_then(|mut f| f.read_exact(&mut cab)).is_ok() && &cab == b"MZ" && hecho >= total.min(n.tam.max(1)) && hecho > 1_000_000;
+    if !ok {
+        let _ = std::fs::remove_file(&nuevo);
+        return Err("la descarga llegó incompleta; vuelve a intentarlo".into());
+    }
+    Ok(nuevo)
+}
+
+/// Pone el .exe nuevo en lugar del actual y lo abre. Si sale bien, esta app se cierra.
+#[cfg(not(target_os = "android"))]
+pub fn instalar_y_reiniciar(nuevo: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let viejo = exe.with_file_name(format!("{stem}.viejo.exe"));
+    let _ = std::fs::remove_file(&viejo);
+    std::fs::rename(&exe, &viejo).map_err(|e| format!("no se pudo cambiar el programa: {e}"))?;
+    if let Err(e) = std::fs::rename(nuevo, &exe) {
+        let _ = std::fs::rename(&viejo, &exe);
+        return Err(format!("no se pudo cambiar el programa: {e}"));
+    }
+    if let Err(e) = std::process::Command::new(&exe).spawn() {
+        // no abrió: se vuelve a la versión de antes
+        let _ = std::fs::rename(&exe, nuevo);
+        let _ = std::fs::rename(&viejo, &exe);
+        return Err(format!("no se pudo abrir la versión nueva: {e}"));
+    }
+    std::process::exit(0);
+}
+
+// ---------------------------------------------------------------- Android
+
+/// Baja el APK con el DownloadManager del sistema. Devuelve la Uri (content://) del archivo bajado.
+#[cfg(target_os = "android")]
+pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<String, String> {
+    use jni::objects::{JObject, JValue};
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let app = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let r = (|| -> jni::errors::Result<Result<String, String>> {
+        let servicio = env.new_string("download")?;
+        let dm = env.call_method(&app, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&servicio)])?.l()?;
+        let jurl = env.new_string(&n.url)?;
+        let uri = env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&jurl)])?.l()?;
+        let pedido = env.new_object("android/app/DownloadManager$Request", "(Landroid/net/Uri;)V", &[JValue::Object(&uri)])?;
+        let carpeta = env.new_string("Download")?;
+        let nombre = env.new_string(format!("NoNameStudio-{}.apk", n.version))?;
+        env.call_method(&pedido, "setDestinationInExternalPublicDir", "(Ljava/lang/String;Ljava/lang/String;)Landroid/app/DownloadManager$Request;", &[JValue::Object(&carpeta), JValue::Object(&nombre)])?;
+        let tipo = env.new_string("application/vnd.android.package-archive")?;
+        env.call_method(&pedido, "setMimeType", "(Ljava/lang/String;)Landroid/app/DownloadManager$Request;", &[JValue::Object(&tipo)])?;
+        let titulo = env.new_string(format!("NoName Studio {}", n.version))?;
+        env.call_method(&pedido, "setTitle", "(Ljava/lang/CharSequence;)Landroid/app/DownloadManager$Request;", &[JValue::Object(&titulo)])?;
+        let id = env.call_method(&dm, "enqueue", "(Landroid/app/DownloadManager$Request;)J", &[JValue::Object(&pedido)])?.j()?;
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            let q = env.new_object("android/app/DownloadManager$Query", "()V", &[])?;
+            let ids = env.new_long_array(1)?;
+            env.set_long_array_region(&ids, 0, &[id])?;
+            env.call_method(&q, "setFilterById", "([J)Landroid/app/DownloadManager$Query;", &[JValue::Object(&ids)])?;
+            let c = env.call_method(&dm, "query", "(Landroid/app/DownloadManager$Query;)Landroid/database/Cursor;", &[JValue::Object(&q)])?.l()?;
+            if c.is_null() || !env.call_method(&c, "moveToFirst", "()Z", &[])?.z()? {
+                return Ok(Err("se canceló la descarga".into()));
+            }
+            let mut col = |env: &mut jni::JNIEnv, nombre: &str| -> jni::errors::Result<i32> {
+                let s = env.new_string(nombre)?;
+                env.call_method(&c, "getColumnIndex", "(Ljava/lang/String;)I", &[JValue::Object(&s)])?.i()
+            };
+            let (ce, cb, ct) = (col(&mut env, "status")?, col(&mut env, "bytes_so_far")?, col(&mut env, "total_size")?);
+            let estado = env.call_method(&c, "getInt", "(I)I", &[JValue::Int(ce)])?.i()?;
+            let bajado = env.call_method(&c, "getLong", "(I)J", &[JValue::Int(cb)])?.j()?;
+            let total = env.call_method(&c, "getLong", "(I)J", &[JValue::Int(ct)])?.j()?;
+            env.call_method(&c, "close", "()V", &[])?;
+            if total > 0 {
+                avance((bajado as f32 / total as f32).min(1.0));
+            }
+            match estado {
+                8 => {
+                    let u = env.call_method(&dm, "getUriForDownloadedFile", "(J)Landroid/net/Uri;", &[JValue::Long(id)])?.l()?;
+                    if u.is_null() {
+                        return Ok(Err("no se encontró el archivo bajado".into()));
+                    }
+                    let s = env.call_method(&u, "toString", "()Ljava/lang/String;", &[])?.l()?;
+                    let s: String = env.get_string(&s.into())?.into();
+                    return Ok(Ok(s));
+                }
+                16 => return Ok(Err("falló la descarga (revisa tu conexión)".into())),
+                _ => {}
+            }
+        }
+    })();
+    match r {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = env.exception_clear();
+            Err(format!("Android: {e}"))
+        }
+    }
+}
+
+/// Abre el instalador de Android con el APK bajado. La primera vez Android pide permitir
+/// «Instalar apps desconocidas» para NoName Studio: se abre ese ajuste y devuelve false.
+#[cfg(target_os = "android")]
+pub fn instalar(uri: &str) -> bool {
+    use jni::objects::JValue;
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else { return false };
+    let Ok(mut env) = vm.attach_current_thread() else { return false };
+    let act = crate::audio::actividad_android(&ctx);
+    let r = (|| -> jni::errors::Result<bool> {
+        let pm = env.call_method(&act, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?.l()?;
+        let puede = env.call_method(&pm, "canRequestPackageInstalls", "()Z", &[])?.z()?;
+        if !puede {
+            let accion = env.new_string("android.settings.MANAGE_UNKNOWN_APP_SOURCES")?;
+            let paquete = env.new_string("package:com.nonamestudio.app")?;
+            let u = env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&paquete)])?.l()?;
+            let i = env.new_object("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", &[JValue::Object(&accion), JValue::Object(&u)])?;
+            env.call_method(&act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&i)])?;
+            return Ok(false);
+        }
+        let juri = env.new_string(uri)?;
+        let u = env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&juri)])?.l()?;
+        let accion = env.new_string("android.intent.action.VIEW")?;
+        let i = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&accion)])?;
+        let tipo = env.new_string("application/vnd.android.package-archive")?;
+        env.call_method(&i, "setDataAndType", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&u), JValue::Object(&tipo)])?;
+        // FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK
+        env.call_method(&i, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(1 | 0x1000_0000)])?;
+        env.call_method(&act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&i)])?;
+        Ok(true)
+    })();
+    match r {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = env.exception_clear();
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    #[test]
+    fn versiones() {
+        assert!(es_mas_nueva("v1.2.0", "1.1.9"));
+        assert!(es_mas_nueva("1.10.0", "1.9.3"));
+        assert!(!es_mas_nueva("v1.1.0", "1.1.0"));
+        assert!(!es_mas_nueva("1.0.9", "1.1.0"));
+    }
+}

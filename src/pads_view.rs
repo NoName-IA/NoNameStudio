@@ -68,7 +68,7 @@ impl StudioApp {
                 let mut cargar_dir: Option<PathBuf> = None;
                 let mut pedir_dir = false;
                 let mut quitar_dir: Option<usize> = None;
-                egui::ComboBox::from_id_salt("pads_kit").selected_text(actual).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("pads_kit").width(170.0).selected_text(actual).show_ui(ui, |ui| {
                     for (i, n) in crate::templates::KITS.iter().enumerate() {
                         if ui.selectable_label(self.pads.kit == Some(i), *n).clicked() {
                             self.elegir_kit(i);
@@ -305,7 +305,7 @@ impl StudioApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Suena en").small().color(DIM));
                 let nombre = melodicos.iter().find(|(id, _)| *id == ch).map(|(_, n)| n.clone()).unwrap_or_default();
-                egui::ComboBox::from_id_salt("pads_ch").selected_text(nombre).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("pads_ch").width(150.0).selected_text(nombre).show_ui(ui, |ui| {
                     for (id, n) in &melodicos {
                         if ui.selectable_label(*id == ch, n).clicked() {
                             self.sel_ch = *id;

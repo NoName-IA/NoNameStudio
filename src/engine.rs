@@ -287,6 +287,8 @@ pub struct Engine {
     lufs_blocks: usize,
     inserts: HashMap<u32, Vec<Box<dyn Proc>>>,
     insts: HashMap<u32, Box<dyn Proc>>,
+    /// instrumentos de NN Banco por canal
+    bancos: HashMap<u32, crate::banco::Banco>,
     pev: Vec<(u32, u64, Ev)>,
     evbuf: Vec<Ev>,
     clock: u64,
@@ -371,6 +373,7 @@ impl Engine {
             lufs_blocks: 0,
             inserts: HashMap::new(),
             insts: HashMap::new(),
+            bancos: HashMap::new(),
             pev: Vec::with_capacity(512),
             evbuf: Vec::with_capacity(256),
             clock: 0,
@@ -484,6 +487,9 @@ impl Engine {
             Cmd::Project(p) => {
                 let old_sps = self.sps();
                 self.proj = *p;
+                // fuera los instrumentos de NN Banco de canales que ya no lo usan
+                let proj = &self.proj;
+                self.bancos.retain(|id, _| proj.channel(*id).is_some_and(|c| c.inst == Inst::Banco));
                 let new_sps = self.sps();
                 if (old_sps - new_sps).abs() > 1e-9 {
                     let steps = self.pos / old_sps;
@@ -515,6 +521,9 @@ impl Engine {
                 self.pev.retain(|e| !e.2.on);
                 for e in self.pev.iter_mut() {
                     e.1 = now;
+                }
+                for b in self.bancos.values_mut() {
+                    b.soltar();
                 }
             }
             Cmd::SetMode(m) => self.mode = m,
@@ -553,7 +562,7 @@ impl Engine {
                     for v in self.voices.iter_mut().filter(|v| v.ch == ci && v.held && v.note == m) {
                         v.release();
                     }
-                    if self.proj.channels[ci].inst == Inst::Plugin {
+                    if matches!(self.proj.channels[ci].inst, Inst::Plugin | Inst::Banco) {
                         let at = self.clock;
                         self.pev.push((ch, at, Ev { at: 0, on: false, note: m, vel: 0.0 }));
                     }
@@ -890,7 +899,7 @@ impl Engine {
                     self.voices.push(v);
                 }
             }
-            Inst::Plugin => {
+            Inst::Plugin | Inst::Banco => {
                 let id = c.id;
                 let m = (t.m + c.tune).round().clamp(0.0, 127.0) as u8;
                 let at = self.clock + t.delay as u64;
@@ -1453,10 +1462,52 @@ impl Engine {
                 p.process(&mut self.chl[i][..frames], &mut self.chr[i][..frames], &self.evbuf);
             }
         }
+        // NN Banco
+        for i in 0..nch {
+            let c = &self.proj.channels[i];
+            if c.inst != Inst::Banco {
+                continue;
+            }
+            let (id, prog) = (c.id, c.gm);
+            if !self.bancos.contains_key(&id) {
+                // el banco se lee en otro hilo (al exportar se espera a que esté)
+                if crate::banco::lista().is_none() {
+                    if self.offline {
+                        crate::banco::fuente();
+                    } else {
+                        crate::banco::cargar_de_fondo();
+                    }
+                }
+                match crate::banco::Banco::new(sr, prog) {
+                    Some(b) => {
+                        self.bancos.insert(id, b);
+                    }
+                    None => continue,
+                }
+            }
+            let Some(b) = self.bancos.get_mut(&id) else { continue };
+            b.programa(prog);
+            self.evbuf.clear();
+            let (clock, end) = (self.clock, self.clock + frames as u64);
+            let evbuf = &mut self.evbuf;
+            self.pev.retain(|e| {
+                if e.0 == id && e.1 < end {
+                    let mut ev = e.2;
+                    ev.at = e.1.saturating_sub(clock) as u32;
+                    evbuf.push(ev);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.evbuf.sort_by_key(|e| (e.at, e.on));
+            b.process(&mut self.chl[i][..frames], &mut self.chr[i][..frames], &self.evbuf);
+        }
         // eventos de plugins cuyo canal ya no tiene instrumento
         if self.pev.len() > 400 {
             let insts = &self.insts;
-            self.pev.retain(|e| insts.contains_key(&e.0));
+            let bancos = &self.bancos;
+            self.pev.retain(|e| insts.contains_key(&e.0) || bancos.contains_key(&e.0));
         }
 
         // canales: EQ rápida, filtro, NN EQ, NN Dynamics (sidechain), plugins, fader → buses

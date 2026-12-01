@@ -401,6 +401,11 @@ pub fn compartir_archivo(ruta: &std::path::Path) {
 pub static ACTIVIDAD: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 #[cfg(target_os = "android")]
+pub fn actividad_android(ctx: &ndk_context::AndroidContext) -> jni::objects::JObject<'static> {
+    actividad(ctx)
+}
+
+#[cfg(target_os = "android")]
 fn actividad(ctx: &ndk_context::AndroidContext) -> jni::objects::JObject<'static> {
     let a = ACTIVIDAD.load(std::sync::atomic::Ordering::Relaxed);
     let p = if a.is_null() { ctx.context() } else { a };

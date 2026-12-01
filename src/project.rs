@@ -62,10 +62,12 @@ pub enum Inst {
     Shaker,
     Ride,
     Crash,
+    /// NN Banco: 128 instrumentos reales (General MIDI) y una batería
+    Banco,
 }
 
 impl Inst {
-    pub const ALL: [Inst; 22] = [
+    pub const ALL: [Inst; 23] = [
         Inst::Kick,
         Inst::Snare,
         Inst::Clap,
@@ -85,6 +87,7 @@ impl Inst {
         Inst::Bass,
         Inst::Bell,
         Inst::Synth,
+        Inst::Banco,
         Inst::Vocal,
         Inst::Sampler,
         Inst::Audio,
@@ -120,6 +123,7 @@ impl Inst {
             Inst::Shaker => "Shaker",
             Inst::Ride => "Ride",
             Inst::Crash => "Crash",
+            Inst::Banco => "NN Banco",
         }
     }
     /// Canales que se escriben con el piano roll.
@@ -197,6 +201,9 @@ pub struct Channel {
     /// canal congelado: id del canal de audio con su sonido ya calculado (0 = no está congelado)
     #[serde(default)]
     pub congelado: u32,
+    /// instrumento de NN Banco (0..127 de General MIDI, 128 = batería)
+    #[serde(default)]
+    pub gm: u16,
 }
 
 impl Channel {
@@ -231,6 +238,7 @@ impl Channel {
             armado: false,
             entrada: 0,
             congelado: 0,
+            gm: 0,
         }
     }
 }

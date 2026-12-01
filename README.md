@@ -18,6 +18,7 @@
 **Componer**
 - Channel Rack con secuenciador de pasos, Piano Roll con escalas e imán, arpegiador y swing.
 - Instrumentos propios: batería, bajo, Rhodes, pad, campana, **NN Sampler** y el sintetizador **NN Wave** (12 presets).
+- **NN Banco**: 128 instrumentos reales (pianos, guitarras, bajos, cuerdas, metales, maderas, sintetizadores, del mundo…) y una batería, sin internet y también en el teléfono. Banco [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS) de S. Christian Collins.
 - 14 golpes de batería sintetizados: Kick, Snare, Clap, Rim, Hi-hat, Open Hat, Tom, Conga, Cowbell, Clave, Snap, Shaker, Ride y Crash.
 - Plantillas para empezar rápido: Trap, Reggaetón, Boom bap, House, Lo-fi, Drill y Trap oscuro.
 - MIDI: teclado en vivo, importar y exportar archivos `.mid`.
@@ -96,8 +97,11 @@
 
 **Separar y recrear una canción** (Herramientas › Separar y recrear una canción)
 - Separación con IA en la PC: la voz con **Mel-Band RoFormer** (el modelo de voz con mejor SDR de audio-separator) y los instrumentos con **Demucs** (htdemucs_ft en «Máxima», htdemucs en «Alta»); también «Rápida» (solo Demucs) y «Clásica» sin IA (la única en el teléfono). 2, 4 o 6 pistas.
-- Necesita Python y el paquete `audio-separator` (botón «Instalar» en la ventana); los modelos se bajan la primera vez a `%LOCALAPPDATA%\NoName Studio\modelos`.
-- **Recrear la canción**: el proyecto toma el tempo exacto y la tonalidad; cada pista queda en su propia pista de la Playlist, alineada al compás; y un patrón «Recreación» toca la batería, el bajo (también 808), los acordes y la melodía de la voz con los instrumentos del estudio. Botones para escuchar las separadas, la recreación o las dos.
+- Necesita Python y los paquetes `audio-separator` y `basic-pitch` (botones «Instalar» en la ventana); los modelos se bajan la primera vez a `%LOCALAPPDATA%\NoName Studio\modelos`.
+- **Recrear la canción**: el proyecto toma el tempo exacto y la tonalidad; cada pista queda en su propia pista de la Playlist, alineada al compás; y un patrón «Recreación» la toca con notas que puedes editar. Botones para escuchar las separadas, la recreación o las dos.
+- **Con sus mismos sonidos**: el bombo, la caja, el hi-hat y el bajo (también el 808) se sacan de la misma canción y quedan en canales NN Sampler; el bajo se afina para tocar cualquier nota.
+- **Las notas reales**: en la PC, **Basic Pitch** (el lector de notas con IA de Spotify) lee las notas de la voz, la guitarra, el piano y lo demás, también acordes y varias notas a la vez. Sin él, se leen los acordes.
+- **El instrumento que más se parece**: cada pista se toca con varios instrumentos de NN Banco y se queda el que suena más parecido (color y caída del sonido), con el volumen ajustado.
 
 **Herramientas**
 - Afinador (guitarra, bajo o cromático), prueba de latencia automática y **mapeos MIDI** para mover volúmenes, paneos y filtros con tu controlador.
@@ -180,9 +184,11 @@ cargo run --example features      # comprueba el motor: afinación, Retune, armo
 cargo run --example rendimiento   # mide cuánto procesador usa cada proyecto
 cargo run --example efectos_nuevos   # cada efecto con un tono y con ruido: nivel de salida y valores válidos
 cargo run --example analisis_prueba  # Splitter, tempo, audio a MIDI y Voice Changer con una mezcla sintética
+cargo run --example recrear_prueba -- mezcla.wav voz.wav bateria.wav bajo.wav otros.wav [notas.txt]   # recreación de una canción separada
+cargo run --example banco_prueba     # NN Banco: cuánto tarda en leerse y el nivel de cada instrumento
 cargo run --example convertir -- proyecto.nns.json   # pasa un proyecto viejo al formato .nns
 ```
 
 ## Hecho con
 
-[Rust](https://www.rust-lang.org) · [egui](https://github.com/emilk/egui) · [cpal](https://github.com/RustAudio/cpal) · [symphonia](https://github.com/pdeljanov/Symphonia) · [midir](https://github.com/Boddlnagg/midir) · [CLAP](https://cleveraudio.org)
+[Rust](https://www.rust-lang.org) · [egui](https://github.com/emilk/egui) · [cpal](https://github.com/RustAudio/cpal) · [symphonia](https://github.com/pdeljanov/Symphonia) · [midir](https://github.com/Boddlnagg/midir) · [CLAP](https://cleveraudio.org) · [rustysynth](https://github.com/sinshu/rustysynth) · [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS)

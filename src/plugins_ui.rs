@@ -33,6 +33,10 @@ pub(super) enum Win {
     Paleta,
     /// separar y recrear una canción
     Separador,
+    /// explorador de instrumentos
+    Instrumentos,
+    /// buscar e instalar una versión nueva
+    Actualizar,
 }
 
 pub(super) struct TakeView {
@@ -167,8 +171,37 @@ impl StudioApp {
                     self.separador.calidad = std::env::var("NN_SEP_CALIDAD").ok().and_then(|c| c.parse().ok()).unwrap_or(3);
                     self.separador.pistas = std::env::var("NN_SEP_PISTAS").ok().and_then(|c| c.parse().ok()).unwrap_or(4);
                     self.separador.ia.store(1, Ordering::Relaxed);
+                    // NN_SEP_NOTAS=1: leer las notas con Basic Pitch
+                    self.separador.notas.store(if std::env::var("NN_SEP_NOTAS").is_ok() { 1 } else { 2 }, Ordering::Relaxed);
                     self.separador.revisado = true;
                     self.separador_empezar();
+                }
+                return;
+            }
+            // un canal de NN Banco con su botón de instrumento
+            "banco" => {
+                let id = self.p.new_id();
+                let mut c = Channel::new(id, Inst::Banco);
+                c.gm = 27;
+                c.name = crate::banco::nombre(27).to_string();
+                self.p.channels.push(c);
+                crate::banco::cargar_de_fondo();
+                self.sel_ch = id;
+                self.view = View::Rack;
+                self.send();
+                return;
+            }
+            "actualizar" => {
+                self.buscar_actualizacion(true);
+                return;
+            }
+            "instrumentos" => {
+                self.abrir_instrumentos(ParaQue::Canal);
+                if let Ok(c) = std::env::var("NN_INST_CAT") {
+                    self.nav_inst.cat = c.parse().unwrap_or(0);
+                }
+                if let Ok(b) = std::env::var("NN_INST_BUSCAR") {
+                    self.nav_inst.buscar = b;
                 }
                 return;
             }
@@ -581,6 +614,11 @@ impl StudioApp {
             Win::Teclas => "Teclas inteligentes".into(),
             Win::Paleta => "Paleta: loops que combinan".into(),
             Win::Separador => "Separar y recrear una canción".into(),
+            Win::Actualizar => "Actualizar NoName Studio".into(),
+            Win::Instrumentos => match self.nav_inst.para {
+                ParaQue::Cambiar(_) => "Cambiar instrumento".into(),
+                _ => "Agregar instrumento".into(),
+            },
         }
     }
 
@@ -600,6 +638,13 @@ impl StudioApp {
                 close.push(w);
                 continue;
             }
+            // en el teléfono el explorador de instrumentos usa toda la pantalla
+            if w == Win::Instrumentos && self.plat.mobile {
+                if !self.instrumentos_pantalla(ctx) {
+                    close.push(w);
+                }
+                continue;
+            }
             let mut open = true;
             let pantalla = ctx.content_rect();
             let id_ventana = egui::Id::new(("plugin", format!("{w:?}")));
@@ -610,7 +655,8 @@ impl StudioApp {
                 .collapsible(true)
                 .default_pos(Pos2::new(120.0 + i as f32 * 30.0, 110.0 + i as f32 * 30.0))
                 .frame(Frame::window(&ctx.global_style()).fill(Color32::from_gray(25)));
-            if w == Win::Settings || self.plat.mobile {
+            let dialogo = matches!(w, Win::Settings | Win::Instrumentos | Win::Actualizar);
+            if dialogo || self.plat.mobile {
                 // como un cuadro de diálogo: aparece al centro y, si no entra, se desliza;
                 // se puede arrastrar desde la barra de título (también en el teléfono)
                 ventana = ventana
@@ -618,11 +664,19 @@ impl StudioApp {
                     .current_pos(pos_dialogo(ctx, id_ventana))
                     .collapsible(false)
                     // Ajustes desliza solo su contenido: secciones y barra de abajo quedan fijas
-                    .vscroll(w != Win::Settings)
+                    .vscroll(!dialogo)
                     .max_height((pantalla.height() - 50.0).max(200.0))
                     .max_width((pantalla.width() - 30.0).max(300.0));
             }
-            ventana.show(ctx, |ui| match w {
+            // la ventana nunca se achica mientras está abierta: si al pasar de una opción a otra
+            // el contenido cambia de tamaño, antes la ventana se encogía y crecía (y, centrada, se
+            // movía): eso era el «temblor». Ahora guarda el tamaño más grande que tuvo.
+            let id_tam = id_ventana.with("tam_max");
+            let tope = Vec2::new((pantalla.width() - 60.0).max(200.0), (pantalla.height() - 110.0).max(150.0));
+            let tam_max: Vec2 = ctx.data(|d| d.get_temp(id_tam)).unwrap_or(Vec2::ZERO).min(tope);
+            let resp = ventana.show(ctx, |ui| {
+                ui.set_min_size(tam_max);
+                match w {
                     Win::Eq(ch) => self.eq_window(ui, ch),
                     Win::Comp(ch) => self.comp_window(ui, ch),
                     Win::Dyn => self.dyn_window(ui),
@@ -646,11 +700,24 @@ impl StudioApp {
                     Win::Teclas => self.teclas_window(ui),
                     Win::Paleta => self.paleta_window(ui),
                     Win::Separador => self.separador_window(ui),
+                    Win::Actualizar => self.actualizar_window(ui),
+                    Win::Instrumentos => {
+                        if !self.instrumentos_window(ui) {
+                            self.wins.retain(|x| *x != Win::Instrumentos);
+                        }
+                    }
                     Win::Micro => {
                         ui.label("El micrófono ahora está en el panel de abajo.");
                     }
-                });
+                }
+                ui.min_rect().size()
+            });
+            if let Some(t) = resp.and_then(|r| r.inner) {
+                // plegada (sin contenido) no cuenta
+                ctx.data_mut(|d| d.insert_temp(id_tam, tam_max.max(t).min(tope)));
+            }
             if !open {
+                ctx.data_mut(|d| d.remove::<Vec2>(id_tam));
                 close.push(w);
             }
         }

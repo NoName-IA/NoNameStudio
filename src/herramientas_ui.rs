@@ -509,6 +509,8 @@ impl StudioApp {
                 }
             });
         });
+        // separar canciones: solo en la PC
+        #[cfg(not(target_os = "android"))]
         egui::CollapsingHeader::new(RichText::new("Splitter (separar en pistas)").strong()).id_salt("plm_split").show(ui, |ui| {
             if ui.add(egui::Button::new(RichText::new("Separar con IA y recrear la canción…").strong()).min_size(Vec2::new(ui.available_width(), alto))).on_hover_text("La mejor calidad: voz con Mel-Band RoFormer y los instrumentos con Demucs; además toma el tempo y la tonalidad y la recrea con los instrumentos del estudio").clicked() {
                 self.abrir_separador(Some(id));

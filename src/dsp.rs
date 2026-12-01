@@ -241,7 +241,7 @@ impl Voice {
             Inst::Pad => (Biquad::new(FType::Low, 500.0, 0.5, 0.0, sr), Biquad::default(), len.max(0.2) + 0.75),
             Inst::Bass => (Biquad::new(FType::Low, 320.0, 0.7, 0.0, sr), Biquad::default(), len.max(0.08)),
             Inst::Bell => (Biquad::default(), Biquad::default(), 1.2),
-            Inst::Synth | Inst::Vocal | Inst::Sampler | Inst::Audio | Inst::Plugin => (Biquad::default(), Biquad::default(), len.max(0.05)),
+            Inst::Synth | Inst::Vocal | Inst::Sampler | Inst::Audio | Inst::Plugin | Inst::Banco => (Biquad::default(), Biquad::default(), len.max(0.05)),
             Inst::Tom => (Biquad::new(FType::Band, 2500.0, 0.8, 0.0, sr), Biquad::default(), 0.45 * d + 0.05),
             Inst::Conga => (Biquad::new(FType::Band, 3000.0, 1.0, 0.0, sr), Biquad::default(), 0.22 * d + 0.03),
             Inst::Cowbell => (Biquad::new(FType::Band, 900.0 * k, 2.0, 0.0, sr), Biquad::default(), 0.35 * d + 0.03),
@@ -572,7 +572,7 @@ impl Voice {
                 let fade = ((self.end - t) / 0.01).clamp(0.0, 1.0);
                 (d[i] + (d[i + 1] - d[i]) * fr) * fade
             }
-            Inst::Sampler | Inst::Audio | Inst::Plugin => 0.0,
+            Inst::Sampler | Inst::Audio | Inst::Plugin | Inst::Banco => 0.0,
             Inst::Bell => {
                 self.ph[0] = (self.ph[0] + self.freq * dt).fract();
                 self.ph[1] = (self.ph[1] + self.freq * 3.01 * dt).fract();
