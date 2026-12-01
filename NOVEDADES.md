@@ -1,7 +1,10 @@
 # Novedades de NoName Studio
 
 Cada versión empieza con `## <número>`. La app muestra la sección de su versión la primera vez que
-se abre ya actualizada (ventana «Novedades»), y `tools\publicar.ps1` la usa como texto del release.
+se abre ya actualizada (ventana «Novedades») y también en el aviso de actualización.
+
+Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
+APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
 ## 1.2.0
 

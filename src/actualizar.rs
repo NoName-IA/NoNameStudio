@@ -1,4 +1,7 @@
-//! Actualizar la app sola desde las versiones publicadas en GitHub (Releases de NoName-IA/NoNameStudio).
+//! Actualizar la app sola desde el repositorio de GitHub (NoName-IA/NoNameStudio), sin Releases:
+//! la versión publicada es la que está en la rama main. Se lee `Cargo.toml` (número de versión) y
+//! `NOVEDADES.md` (qué trae), y se baja `dist/NoNameStudio.exe` o `dist/NoNameStudio.apk` de ese
+//! mismo commit. Así, hacer commit + push con la versión nueva ya es publicarla.
 //! - PC: baja el NoNameStudio.exe nuevo junto al actual, los cambia de nombre (Windows deja renombrar
 //!   un .exe abierto) y abre el nuevo. El motor de separación (carpeta `motor`) no se toca.
 //! - Android: lo baja el sistema (DownloadManager, a Descargas) y abre el instalador: Android siempre
@@ -46,36 +49,60 @@ fn texto_error(e: ureq::Error) -> String {
     }
 }
 
-/// Mira en GitHub la última versión publicada. `Ok(None)` = ya tienes la última (o no hay ninguna).
+/// Commit de main en este momento (para bajar todo del mismo commit aunque llegue otro mientras tanto).
+fn commit_main() -> Option<String> {
+    let url = format!("https://api.github.com/repos/{REPO}/commits/main");
+    let mut r = agente(Some(Duration::from_secs(15))).get(&url).header("Accept", "application/vnd.github.sha").call().ok()?;
+    let sha = r.body_mut().read_to_string().ok()?.trim().to_string();
+    (sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some(sha)
+}
+
+fn crudo(rama: &str, ruta: &str) -> String {
+    format!("https://raw.githubusercontent.com/{REPO}/{rama}/{ruta}")
+}
+
+fn leer_texto(url: &str) -> Result<String, String> {
+    let mut r = agente(Some(Duration::from_secs(20))).get(url).call().map_err(texto_error)?;
+    r.body_mut().read_to_string().map_err(|e| e.to_string())
+}
+
+/// La sección `## <versión>` de NOVEDADES.md.
+pub fn notas_de(novedades: &str, version: &str) -> String {
+    let mut dentro = false;
+    let mut out = vec![];
+    for l in novedades.lines() {
+        if let Some(v) = l.strip_prefix("## ") {
+            if dentro {
+                break;
+            }
+            dentro = v.trim() == version;
+            continue;
+        }
+        if dentro {
+            out.push(l);
+        }
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// Mira en GitHub (rama main) si hay una versión más nueva. `Ok(None)` = ya tienes la última.
 pub fn buscar() -> Result<Option<Nueva>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let txt = match agente(Some(Duration::from_secs(20))).get(&url).header("Accept", "application/vnd.github+json").call() {
-        Ok(mut r) => r.body_mut().read_to_string().map_err(|e| e.to_string())?,
-        // todavía no hay versiones publicadas
-        Err(ureq::Error::StatusCode(404)) => return Ok(None),
-        Err(e) => return Err(texto_error(e)),
+    let rama = commit_main().unwrap_or_else(|| "main".into());
+    let cargo = leer_texto(&crudo(&rama, "Cargo.toml"))?;
+    let Some(version) = cargo.lines().find_map(|l| l.strip_prefix("version = \"").and_then(|x| x.strip_suffix('"'))).map(str::to_string) else {
+        return Err("no se pudo leer la versión publicada".into());
     };
-    let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-    let tag = v["tag_name"].as_str().unwrap_or_default();
-    if !es_mas_nueva(tag, version_actual()) {
+    // NN_VERSION_FINGIDA=1.0.0: hacer como si la app fuera más vieja (pruebas)
+    let actual = std::env::var("NN_VERSION_FINGIDA").unwrap_or_else(|_| version_actual().to_string());
+    if !es_mas_nueva(&version, &actual) {
         return Ok(None);
     }
-    let ext = if cfg!(target_os = "android") { ".apk" } else { ".exe" };
-    let Some(a) = v["assets"].as_array().and_then(|l| {
-        l.iter().find(|a| a["name"].as_str().is_some_and(|n| {
-            let n = n.to_lowercase();
-            n.ends_with(ext) && !n.contains("setup")
-        }))
-    }) else {
-        // publicada sin el archivo para este aparato
-        return Ok(None);
-    };
-    Ok(Some(Nueva {
-        version: tag.trim_start_matches(['v', 'V']).to_string(),
-        notas: v["body"].as_str().unwrap_or_default().trim().to_string(),
-        url: a["browser_download_url"].as_str().unwrap_or_default().to_string(),
-        tam: a["size"].as_u64().unwrap_or(0),
-    }))
+    let notas = leer_texto(&crudo(&rama, "NOVEDADES.md")).map(|t| notas_de(&t, &version)).unwrap_or_default();
+    let archivo = if cfg!(target_os = "android") { "dist/NoNameStudio.apk" } else { "dist/NoNameStudio.exe" };
+    let url = crudo(&rama, archivo);
+    // tamaño (para mostrarlo y comprobar que la descarga llegó completa)
+    let tam = agente(Some(Duration::from_secs(15))).head(&url).call().ok().and_then(|r| r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok())).unwrap_or(0);
+    Ok(Some(Nueva { version, notas, url, tam }))
 }
 
 // ---------------------------------------------------------------- PC
@@ -290,5 +317,11 @@ mod pruebas {
         assert!(es_mas_nueva("1.10.0", "1.9.3"));
         assert!(!es_mas_nueva("v1.1.0", "1.1.0"));
         assert!(!es_mas_nueva("1.0.9", "1.1.0"));
+    }
+    #[test]
+    fn notas() {
+        let t = "# X\n\n## 1.3.0\n- a\n- b\n\n## 1.2.0\n- c\n";
+        assert_eq!(notas_de(t, "1.3.0"), "- a\n- b");
+        assert_eq!(notas_de(t, "1.2.0"), "- c");
     }
 }
