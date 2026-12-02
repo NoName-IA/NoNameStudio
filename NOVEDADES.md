@@ -6,6 +6,21 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.3
+
+### Tutorial
+- Nuevo tutorial más corto: cada paso pasa solo al siguiente cuando haces la tarea, sin botón «Siguiente».
+- Si empiezas con un proyecto vacío, arma una base de trap oscuro y marca dónde poner los golpes y las notas.
+- Movimientos más suaves y el recuadro siempre señala el botón correcto.
+
+### Animaciones
+- El panel del Piano Roll cae y rebota al abrirlo o plegarlo.
+- Los grupos de la Playlist se pliegan como acordeón y las ventanas aparecen con suavidad.
+
+### Arreglos
+- «Abrir carpeta» después de exportar abre la carpeta correcta; los stems también muestran el aviso.
+- Los ajustes se guardan al cerrar su ventana.
+
 ## 1.2.2
 
 ### La app
