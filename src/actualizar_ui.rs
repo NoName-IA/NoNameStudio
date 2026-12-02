@@ -5,6 +5,10 @@
 //! - Automática: al encontrar una versión nueva la baja sola; en la PC la deja instalada para la
 //!   próxima vez que abras la app (en el teléfono Android pide el toque en «Instalar»).
 //! - Manual: no baja nada sola; aparece una campana arriba con una bolita cuando hay una nueva.
+//! Mientras la app está abierta vuelve a mirar cada 15 minutos: cada versión nueva que salga se avisa
+//! (en Manual con una notificación abajo; en Automática con la pastilla de la descarga). Si la app
+//! no está al frente, además titila en la barra de tareas. En el teléfono también sale la notificación
+//! de Android (la de la barra de arriba); al tocarla se abre la app en esta ventana.
 use super::*;
 use crate::actualizar::{self, Nueva};
 use std::sync::Mutex;
@@ -29,8 +33,16 @@ pub(super) struct Actualiz {
     pub estado: Arc<Mutex<EstadoAct>>,
     /// ya se buscó al abrir la app
     auto: bool,
-    /// ya se atendió lo encontrado (pedido por el usuario o la bajada automática ya empezó)
-    manual: bool,
+    /// última versión nueva ya atendida (avisada, bajándose o vista en la ventana)
+    avisada: Option<String>,
+    /// notificación «Hay una versión nueva» y cuándo apareció (-1 = todavía no se mostró)
+    aviso: Option<(Nueva, f64)>,
+    /// teléfono: hay una notificación de Android puesta; al volver a la app se abre la ventana
+    #[cfg(target_os = "android")]
+    notif: bool,
+    /// teléfono: con la notificación puesta, la app pasó a segundo plano (o se bajó la cortina)
+    #[cfg(target_os = "android")]
+    fuera: bool,
     /// versión que la actualización automática ya instaló
     auto_lista: Option<String>,
     /// recién actualizada: versión y cuándo empezó el aviso (-1 = todavía no se mostró)
@@ -88,6 +100,15 @@ fn anillo(p: &egui::Painter, c: Pos2, r: f32, avance: f32, tiempo: f64, hecho: b
     }
 }
 
+/// Cada cuánto se vuelve a mirar con la app abierta (NN_CADA_ACT=segundos para pruebas).
+fn cada() -> std::time::Duration {
+    let s = std::env::var("NN_CADA_ACT").ok().and_then(|v| v.parse().ok()).unwrap_or(15 * 60);
+    std::time::Duration::from_secs(s)
+}
+
+/// Cuánto se queda la notificación si no la tocas (con el mouse encima no se va).
+const AVISO_DURA: f32 = 15.0;
+
 fn leer(a: &Arc<Mutex<EstadoAct>>) -> EstadoAct {
     a.lock().map(|e| e.clone()).unwrap_or_default()
 }
@@ -107,7 +128,6 @@ impl StudioApp {
         if matches!(leer(&self.actualiz.estado), EstadoAct::Buscando | EstadoAct::Bajando(..)) {
             return;
         }
-        self.actualiz.manual = manual;
         if manual {
             self.open_win(Win::Actualizar);
         }
@@ -135,13 +155,26 @@ impl StudioApp {
             // NN_SIN_ACTUALIZAR=1: no buscar (pruebas)
             if std::env::var("NN_SIN_ACTUALIZAR").is_err() {
                 self.buscar_actualizacion(false);
+                self.vigilar();
             }
         }
         match leer(&self.actualiz.estado) {
-            // automática: se baja sola (en modo manual solo se prende la bolita de la campana)
-            EstadoAct::Hay(n) if !self.actualiz.manual && !self.settings.act_manual => {
-                self.actualiz.manual = true;
-                self.bajar_actualizacion(n);
+            // salió una versión nueva (al abrir o mientras la app está abierta)
+            EstadoAct::Hay(n) if self.actualiz.avisada.as_deref() != Some(n.version.as_str()) => {
+                self.actualiz.avisada = Some(n.version.clone());
+                if self.wins.contains(&Win::Actualizar) {
+                    // la ventana ya está abierta (la buscaste tú): ahí se ve
+                } else if !self.settings.act_manual {
+                    // automática: se baja sola (la pastilla de abajo avisa)
+                    self.bajar_actualizacion(n);
+                    self.llamar_atencion();
+                } else if self.settings.act_omitida != n.version {
+                    // manual: notificación (y la bolita de la campana)
+                    #[cfg(target_os = "android")]
+                    self.notificar_cel(&n, false);
+                    self.actualiz.aviso = Some((n, -1.0));
+                    self.llamar_atencion();
+                }
             }
             EstadoAct::Lista(n, destino) if !self.settings.act_manual && !self.wins.contains(&Win::Actualizar) && self.actualiz.auto_lista != Some(n.version.clone()) => {
                 self.actualiz.auto_lista = Some(n.version.clone());
@@ -153,21 +186,97 @@ impl StudioApp {
                     }
                     Err(e) => poner(&self.actualiz.estado, EstadoAct::Error(e), &self.ctx),
                 }
-                // en el teléfono hace falta el toque de «Instalar»
+                // en el teléfono hace falta el toque de «Instalar» (y si la app está atrás, la notificación)
                 #[cfg(target_os = "android")]
                 {
                     let _ = destino;
                     self.open_win(Win::Actualizar);
+                    self.notificar_cel(&n, true);
                 }
             }
             _ => {}
+        }
+        // teléfono: se tocó la notificación (la app volvió al frente) → la ventana de actualizar
+        #[cfg(target_os = "android")]
+        if self.actualiz.notif {
+            if !crate::audio::ventana_con_foco() {
+                self.actualiz.fuera = true;
+            } else if self.actualiz.fuera {
+                self.actualiz.notif = false;
+                self.actualiz.fuera = false;
+                if matches!(leer(&self.actualiz.estado), EstadoAct::Hay(_) | EstadoAct::Lista(..)) {
+                    self.actualiz.aviso = None;
+                    self.open_win(Win::Actualizar);
+                }
+                actualizar::quitar_notificacion();
+            }
+        }
+    }
+
+    /// Teléfono: notificación de Android. `lista` = ya está bajada (modo automático).
+    #[cfg(target_os = "android")]
+    fn notificar_cel(&mut self, n: &Nueva, lista: bool) {
+        let titulo = if lista { format!("NoName Studio {} está lista", n.version) } else { format!("Hay una versión nueva: {}", n.version) };
+        let texto = if lista { "Toca para instalarla".to_string() } else { "Toca para ver qué trae e instalarla".to_string() };
+        // novedades sin las marcas del texto (al desplegar la notificación)
+        let mut largo: String = n
+            .notas
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let l = l.trim_start_matches(['-', '*', '•']).trim().replace("**", "");
+                format!("• {l}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if largo.chars().count() > 700 {
+            largo = largo.chars().take(700).collect::<String>() + "…";
+        }
+        match actualizar::notificar(&titulo, &texto, &largo) {
+            Ok(()) => {
+                self.actualiz.notif = true;
+                self.actualiz.fuera = !crate::audio::ventana_con_foco();
+            }
+            Err(e) => eprintln!("notificación: {e}"),
+        }
+    }
+
+    /// Hilo que vuelve a mirar cada tanto mientras la app está abierta. Si sale una versión más nueva
+    /// que la que ya se conoce, la deja en «Hay» (y `actualizacion_paso` la avisa).
+    fn vigilar(&mut self) {
+        let estado = self.actualiz.estado.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(cada());
+            // no se pisa una búsqueda ni una descarga en curso
+            let conocida = match leer(&estado) {
+                EstadoAct::Buscando | EstadoAct::Bajando(..) => continue,
+                EstadoAct::Hay(n) | EstadoAct::Lista(n, _) | EstadoAct::Instalada(n) => Some(n.version),
+                _ => None,
+            };
+            // sin Internet o con error: se calla y prueba la próxima vez
+            if let Ok(Some(n)) = actualizar::buscar() {
+                let mas_nueva = conocida.as_ref().is_none_or(|v| actualizar::es_mas_nueva(&n.version, v));
+                if mas_nueva && !matches!(leer(&estado), EstadoAct::Buscando | EstadoAct::Bajando(..)) {
+                    poner(&estado, EstadoAct::Hay(n), &ctx);
+                }
+            }
+        });
+    }
+
+    /// Si la app no está al frente, que titile en la barra de tareas.
+    fn llamar_atencion(&self) {
+        if let Some(c) = &self.ctx {
+            if !c.input(|i| i.focused) {
+                c.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            }
         }
     }
 
     /// Pruebas: finge una descarga en curso.
     pub(super) fn fingir_bajada(&mut self, avance: f32) {
         self.actualiz.auto = true;
-        self.actualiz.manual = true;
         let n = Nueva { version: "9.9.9".into(), notas: String::new(), url: String::new(), tam: 53_000_000 };
         poner(&self.actualiz.estado, EstadoAct::Bajando(n, avance), &self.ctx);
     }
@@ -175,7 +284,6 @@ impl StudioApp {
     /// Pruebas: finge que hay una versión nueva.
     pub(super) fn fingir_actualizacion(&mut self) {
         self.actualiz.auto = true;
-        self.actualiz.manual = true;
         let n = Nueva { version: "9.9.9".into(), notas: "Prueba".into(), url: String::new(), tam: 14_000_000 };
         poner(&self.actualiz.estado, EstadoAct::Hay(n), &self.ctx);
     }
@@ -228,6 +336,8 @@ impl StudioApp {
                 ctx.request_repaint();
             }
         }
+        // ---- notificación «Hay una versión nueva» (modo manual)
+        self.notificacion_nueva(ctx, ahora, pantalla, movil, abajo);
         // ---- «Se actualizó a la versión …»
         if let Some((v, t0)) = self.actualiz.recien.clone() {
             let t0 = if t0 < 0.0 {
@@ -275,6 +385,88 @@ impl StudioApp {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// Tarjeta abajo a la derecha (en el teléfono, al centro): «Hay una versión nueva» con «Ver e
+    /// instalar» y «Más tarde». Se va sola a los 15 s (la campana sigue con la bolita); con el mouse
+    /// encima no se va.
+    fn notificacion_nueva(&mut self, ctx: &egui::Context, ahora: f64, pantalla: Rect, movil: bool, abajo: f32) {
+        // si ya no hay nada que avisar (se abrió la ventana, se empezó a bajar…) se quita
+        if !matches!(leer(&self.actualiz.estado), EstadoAct::Hay(_)) || self.wins.contains(&Win::Actualizar) {
+            self.actualiz.aviso = None;
+        }
+        let Some((n, t0)) = self.actualiz.aviso.clone() else { return };
+        let t0 = if t0 < 0.0 { ahora } else { t0 };
+        let e = (ahora - t0) as f32;
+        if e > AVISO_DURA {
+            self.actualiz.aviso = None;
+            return;
+        }
+        self.actualiz.aviso = Some((n.clone(), t0));
+        let entra = salida(e / 0.35);
+        let sale = ((AVISO_DURA - e) / 0.5).clamp(0.0, 1.0);
+        let ancho = if movil { 360.0 } else { 320.0 };
+        let alto_boton = if movil { 38.0 } else { 26.0 };
+        let x = if movil { pantalla.center().x - ancho / 2.0 } else { pantalla.right() - ancho - 16.0 };
+        let y = pantalla.bottom() - abajo - if movil { 150.0 } else { 118.0 } + (1.0 - entra) * 30.0;
+        let mut ver = false;
+        let mut cerrar = false;
+        let resp = egui::Area::new(egui::Id::new("act_aviso")).order(egui::Order::Foreground).fixed_pos(Pos2::new(x, y)).show(ctx, |ui| {
+            ui.multiply_opacity(entra * sale);
+            egui::Frame::new()
+                .fill(Color32::from_gray(26))
+                .stroke(Stroke::new(1.0, Color32::from_gray(58)))
+                .corner_radius(12)
+                .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(110) })
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ancho - 24.0);
+                    ui.horizontal(|ui| {
+                        // campanita con bolita roja que late
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        let p = ui.painter();
+                        let c = r.center();
+                        p.circle_filled(c, 15.0, Color32::from_gray(44));
+                        draw_icon(p, Ic::Campana, c, 8.0, Color32::from_gray(235));
+                        let pulso = 1.0 + 0.15 * ((ahora * 4.0).sin() as f32);
+                        p.circle_filled(c + Vec2::new(9.0, -9.0), 4.0 * pulso, Color32::from_rgb(235, 64, 64));
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("Hay una versión nueva: {}", n.version)).strong().color(Color32::WHITE));
+                            // primera línea de sus novedades
+                            let primera = n.notas.lines().map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim()).find(|l| !l.is_empty() && !l.starts_with('#'));
+                            let sub = primera.map(str::to_string).unwrap_or_else(|| format!("Tienes la {}", actualizar::version_actual()));
+                            ui.add(egui::Label::new(RichText::new(sub).small().color(DIM)).truncate());
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Ver e instalar").strong()).min_size(Vec2::new(130.0, alto_boton))).clicked() {
+                            ver = true;
+                        }
+                        if ui.add(egui::Button::new("Más tarde").min_size(Vec2::new(0.0, alto_boton))).on_hover_text("La campana de arriba la sigue mostrando").clicked() {
+                            cerrar = true;
+                        }
+                    });
+                    // barrita del tiempo que le queda
+                    let r = ui.min_rect();
+                    let k = 1.0 - e / AVISO_DURA;
+                    let yb = r.bottom() + 6.0;
+                    ui.painter().line_segment([Pos2::new(r.left(), yb), Pos2::new(r.left() + r.width() * k, yb)], Stroke::new(2.0, Color32::from_white_alpha(60)));
+                });
+        });
+        // con el mouse encima no se va (el reloj se corre)
+        if resp.response.contains_pointer() && e > 0.35 {
+            let dt = ctx.input(|i| i.stable_dt) as f64;
+            self.actualiz.aviso = Some((n, t0 + dt));
+        }
+        if ver {
+            self.actualiz.aviso = None;
+            self.open_win(Win::Actualizar);
+        } else if cerrar {
+            self.actualiz.aviso = None;
+        }
+        ctx.request_repaint();
     }
 
     /// ¿Hay una versión nueva esperando? (para la bolita de la campana)

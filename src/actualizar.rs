@@ -268,6 +268,95 @@ pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<String, String> {
     }
 }
 
+/// Notificación del teléfono (la de la barra de arriba, con sonido): «Hay una versión nueva…».
+/// Al tocarla se abre NoName Studio. Sin el permiso de notificaciones Android no la muestra.
+#[cfg(target_os = "android")]
+pub fn notificar(titulo: &str, texto: &str, largo: &str) -> Result<(), String> {
+    use jni::objects::{JObject, JValue};
+    const CANAL: &str = "actualizaciones";
+    const PAQUETE: &str = "com.nonamestudio.app";
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let app = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let r = (|| -> jni::errors::Result<()> {
+        let servicio = env.new_string("notification")?;
+        let nm = env.call_method(&app, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&servicio)])?.l()?;
+        // canal «Actualizaciones» (se puede apagar desde los ajustes de Android). Importancia 3 = con sonido.
+        let id = env.new_string(CANAL)?;
+        let nombre = env.new_string("Actualizaciones")?;
+        let canal = env.new_object("android/app/NotificationChannel", "(Ljava/lang/String;Ljava/lang/CharSequence;I)V", &[JValue::Object(&id), JValue::Object(&nombre), JValue::Int(3)])?;
+        let desc = env.new_string("Aviso cuando sale una versión nueva de NoName Studio")?;
+        env.call_method(&canal, "setDescription", "(Ljava/lang/String;)V", &[JValue::Object(&desc)])?;
+        env.call_method(&nm, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V", &[JValue::Object(&canal)])?;
+        // al tocarla: abrir la app (la que ya está abierta, no otra)
+        let pm = env.call_method(&app, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?.l()?;
+        let paquete = env.new_string(PAQUETE)?;
+        let abrir = env.call_method(&pm, "getLaunchIntentForPackage", "(Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&paquete)])?.l()?;
+        let mut pendiente = JObject::null();
+        if !abrir.is_null() {
+            // FLAG_ACTIVITY_SINGLE_TOP
+            env.call_method(&abrir, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x2000_0000)])?;
+            // FLAG_IMMUTABLE | FLAG_UPDATE_CURRENT
+            pendiente = env.call_static_method("android/app/PendingIntent", "getActivity", "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;", &[JValue::Object(&app), JValue::Int(0), JValue::Object(&abrir), JValue::Int(0x0400_0000 | 0x0800_0000)])?.l()?;
+        }
+        // ícono de la barra: la campana (res/drawable/ic_notif.xml); si no está, el de la app
+        let res = env.call_method(&app, "getResources", "()Landroid/content/res/Resources;", &[])?.l()?;
+        let (n_ic, n_tipo) = (env.new_string("ic_notif")?, env.new_string("drawable")?);
+        let mut icono = env.call_method(&res, "getIdentifier", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", &[JValue::Object(&n_ic), JValue::Object(&n_tipo), JValue::Object(&paquete)])?.i()?;
+        if icono == 0 {
+            let info = env.call_method(&app, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[])?.l()?;
+            icono = env.get_field(&info, "icon", "I")?.i()?;
+        }
+        let b = env.new_object("android/app/Notification$Builder", "(Landroid/content/Context;Ljava/lang/String;)V", &[JValue::Object(&app), JValue::Object(&id)])?;
+        let sig = |s: &str| format!("({s})Landroid/app/Notification$Builder;");
+        env.call_method(&b, "setSmallIcon", sig("I"), &[JValue::Int(icono)])?;
+        let t = env.new_string(titulo)?;
+        env.call_method(&b, "setContentTitle", sig("Ljava/lang/CharSequence;"), &[JValue::Object(&t)])?;
+        let x = env.new_string(texto)?;
+        env.call_method(&b, "setContentText", sig("Ljava/lang/CharSequence;"), &[JValue::Object(&x)])?;
+        if !largo.is_empty() {
+            // al desplegarla se ven las novedades
+            let estilo = env.new_object("android/app/Notification$BigTextStyle", "()V", &[])?;
+            let l = env.new_string(largo)?;
+            env.call_method(&estilo, "bigText", "(Ljava/lang/CharSequence;)Landroid/app/Notification$BigTextStyle;", &[JValue::Object(&l)])?;
+            env.call_method(&b, "setStyle", sig("Landroid/app/Notification$Style;"), &[JValue::Object(&estilo)])?;
+        }
+        env.call_method(&b, "setAutoCancel", sig("Z"), &[JValue::Bool(1)])?;
+        if !pendiente.is_null() {
+            env.call_method(&b, "setContentIntent", sig("Landroid/app/PendingIntent;"), &[JValue::Object(&pendiente)])?;
+        }
+        let n = env.call_method(&b, "build", "()Landroid/app/Notification;", &[])?.l()?;
+        // siempre el mismo número: una versión nueva reemplaza el aviso de la anterior
+        env.call_method(&nm, "notify", "(ILandroid/app/Notification;)V", &[JValue::Int(4201), JValue::Object(&n)])?;
+        Ok(())
+    })();
+    r.map_err(|e| {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+        format!("Android: {e}")
+    })
+}
+
+/// Quita la notificación (ya se instaló o ya se vio la ventana).
+#[cfg(target_os = "android")]
+pub fn quitar_notificacion() {
+    use jni::objects::{JObject, JValue};
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread() else { return };
+    let app = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let r = (|| -> jni::errors::Result<()> {
+        let servicio = env.new_string("notification")?;
+        let nm = env.call_method(&app, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&servicio)])?.l()?;
+        env.call_method(&nm, "cancel", "(I)V", &[JValue::Int(4201)])?;
+        Ok(())
+    })();
+    if r.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
 /// Abre el instalador de Android con el APK bajado. La primera vez Android pide permitir
 /// «Instalar apps desconocidas» para NoName Studio: se abre ese ajuste y devuelve false.
 #[cfg(target_os = "android")]

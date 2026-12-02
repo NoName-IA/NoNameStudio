@@ -3628,7 +3628,8 @@ impl eframe::App for StudioApp {
         if !self.permisos_pedidos && self.inicio.elapsed() >= Duration::from_millis(1500) {
             self.permisos_pedidos = true;
             // al abrir solo el micrófono; el de los archivos se pide al buscar un sonido en el teléfono
-            let r = audio::pedir_permisos(&["android.permission.RECORD_AUDIO"]);
+            // y las notificaciones (aviso de versiones nuevas; Android 13 o más nuevo)
+            let r = audio::pedir_permisos(&["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"]);
             if r.starts_with("error") {
                 self.msg = format!("No se pudieron pedir los permisos: {r}");
             } else {
