@@ -87,6 +87,13 @@ fn hz_txt(f: f32) -> String {
 impl StudioApp {
     /// Abre ventanas de plugins para revisión visual (opción --plugins).
     pub fn debug_open(&mut self, which: &str) {
+        // base del tutorial + un paso: «tutbase1» (golpes), «tutbase4» (notas)…
+        if let Some(n) = which.strip_prefix("tutbase").and_then(|x| x.parse::<usize>().ok()) {
+            self.tut_preparar_base();
+            self.tut = Some(n);
+            self.tut_mostrar(n);
+            return;
+        }
         if let Some(n) = which.strip_prefix("tut").and_then(|x| x.parse::<usize>().ok()) {
             self.tut = Some(n);
             self.tut_mostrar(n);
@@ -608,6 +615,10 @@ impl StudioApp {
             if matches!(w, Win::Retune(_)) {
                 self.retune_detener();
             }
+            if w == Win::Settings {
+                // volver a tocar el engranaje cierra los ajustes y los guarda
+                self.ajustes_guardar_al_cerrar();
+            }
         } else {
             self.open_win(w);
         }
@@ -751,6 +762,26 @@ impl StudioApp {
                 }
                 ui.min_rect().size()
             });
+            // al abrirse, además del fundido de egui, la ventana crece de 0,97 a 1,0 en 160 ms
+            let id_abierta = id_ventana.with("abierta_t");
+            let ahora = ctx.input(|i| i.time);
+            // (t0, cuadro en que se vio): si no se vio en el cuadro anterior, se acaba de abrir
+            let cuadro = ctx.cumulative_pass_nr();
+            let t0 = ctx.data_mut(|d| {
+                let e = d.get_temp_mut_or_insert_with(id_abierta, || (ahora, cuadro));
+                if e.1 + 1 < cuadro {
+                    e.0 = ahora;
+                }
+                e.1 = cuadro;
+                e.0
+            });
+            let k = ((ahora - t0) as f32 / 0.16).clamp(0.0, 1.0);
+            if let Some(r) = &resp {
+                if k < 1.0 {
+                    movimiento::escalar_capa(ctx, r.response.layer_id, r.response.rect.center(), 0.97 + 0.03 * movimiento::salida(k));
+                    ctx.request_repaint();
+                }
+            }
             if let Some(t) = resp.and_then(|r| r.inner) {
                 // plegada (sin contenido) no cuenta
                 ctx.data_mut(|d| d.insert_temp(id_tam, tam_max.max(t).min(tope)));
@@ -763,6 +794,9 @@ impl StudioApp {
         // al cerrar el Retune se deja de escuchar
         if close.iter().any(|w| matches!(w, Win::Retune(_))) {
             self.retune_detener();
+        }
+        if close.contains(&Win::Settings) {
+            self.ajustes_guardar_al_cerrar();
         }
         self.wins.retain(|w| !close.contains(w));
     }

@@ -443,9 +443,41 @@ impl StudioApp {
 
     // ============================ grupos plegados ============================
 
+
     /// Posición (desde arriba de las pistas) y alto de cada fila de la playlist. Las pistas de un
     /// grupo plegado quedan todas en la fila de la primera (alto 0 las demás): sus clips se ven juntos.
+    /// Al plegar o desplegar un grupo las filas viajan de su lugar viejo al nuevo en 180 ms.
     pub(super) fn filas_pl(&self) -> Vec<(f32, f32)> {
+        let destino = self.filas_destino();
+        let Some((antes, t0)) = &self.filas_anim else { return destino };
+        let k = t0.elapsed().as_secs_f32() / PLEGAR_S;
+        if k >= 1.0 || antes.len() != destino.len() {
+            return destino;
+        }
+        // como un acordeón: cada fila queda justo debajo de la anterior y su alto va cambiando;
+        // la que se pliega se queda en su lugar y la de abajo sube tapándola (no pisa a la primera
+        // del grupo, que se dibuja antes)
+        let k = movimiento::salida(k);
+        let mut y = 0.0;
+        antes
+            .iter()
+            .zip(&destino)
+            .map(|(a, b)| {
+                let h = a.1 + (b.1 - a.1) * k;
+                let f = (y, h);
+                y += h;
+                f
+            })
+            .collect()
+    }
+
+    /// ¿Las filas se están moviendo (plegar/desplegar un grupo)?
+    pub(super) fn filas_animando(&self) -> bool {
+        self.filas_anim.as_ref().is_some_and(|(_, t0)| t0.elapsed().as_secs_f32() < PLEGAR_S)
+    }
+
+    /// Filas sin animación: dónde quedan una vez plegados/desplegados los grupos.
+    fn filas_destino(&self) -> Vec<(f32, f32)> {
         let n = self.p.tracks.len();
         let mut v = Vec::with_capacity(n);
         let mut y = 0.0;
@@ -494,6 +526,7 @@ impl StudioApp {
 
     /// Pliega o despliega un grupo.
     pub(super) fn plegar_grupo(&mut self, id: u32) {
+        self.filas_anim = Some((self.filas_pl(), Instant::now()));
         let n = self.p.pistas_del_grupo(id).len();
         if let Some(g) = self.p.grupo_mut(id) {
             g.plegado = !g.plegado;
@@ -502,3 +535,6 @@ impl StudioApp {
         self.cambios = true;
     }
 }
+
+/// Duración del plegado/desplegado de un grupo (segundos).
+const PLEGAR_S: f32 = 0.18;

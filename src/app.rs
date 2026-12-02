@@ -68,6 +68,8 @@ use instrumentos_ui::{NavInst, ParaQue};
 mod roll_lateral;
 #[path = "vistas_ui.rs"]
 mod vistas_ui;
+#[path = "movimiento.rs"]
+mod movimiento;
 use vistas_ui::AnimVistas;
 #[path = "separador_ui.rs"]
 mod separador_ui;
@@ -294,6 +296,12 @@ pub struct StudioApp {
     tut_rects: std::collections::HashMap<&'static str, Rect>,
     tut_base: usize,
     tut_ok: bool,
+    /// en este paso ya se vio la tarea sin hacer (evita que un paso se cumpla solo al entrar)
+    tut_falso: bool,
+    /// se abrió el menú Exportar durante este paso del tutorial
+    tut_export: bool,
+    /// el tutorial armó su base oscura: marca dónde poner los golpes y las notas
+    tut_guia: bool,
     /// picos (cada 10 ms) de lo que se está grabando
     rec_peaks: Vec<f32>,
     rec_leido: usize,
@@ -375,6 +383,10 @@ pub struct StudioApp {
     elegir_kit_dir: bool,
     /// última canción exportada (aviso con «Compartir» / «Abrir carpeta»)
     exportado: Option<(PathBuf, Instant)>,
+    /// cuándo se pidió cerrar el aviso de exportado (sale animado por el mismo borde)
+    exportado_cierre: Option<Instant>,
+    /// filas de la playlist antes de plegar/desplegar un grupo y cuándo empezó el cambio
+    filas_anim: Option<(Vec<(f32, f32)>, Instant)>,
     elegir_cache: Option<(PathBuf, Vec<(String, PathBuf, bool)>)>,
     /// panel lateral de letras y notas
     letras_panel: bool,
@@ -615,6 +627,9 @@ impl StudioApp {
             tut_rects: Default::default(),
             tut_base: 0,
             tut_ok: false,
+            tut_falso: false,
+            tut_export: false,
+            tut_guia: false,
             rec_peaks: Vec::new(),
             rec_leido: 0,
             mic_mon: None,
@@ -661,6 +676,8 @@ impl StudioApp {
             elegir_al_rack: false,
             elegir_kit_dir: false,
             exportado: None,
+            exportado_cierre: None,
+            filas_anim: None,
             elegir_cache: None,
             letras_panel: false,
             retune: None,
@@ -1225,9 +1242,9 @@ impl StudioApp {
                 let secs = j.started.elapsed().as_secs_f32();
                 let fmt = j.fmt;
                 if let Ok(d) = &r {
-                    if fmt != Format::Stems {
-                        self.exportado = Some((d.path.clone(), Instant::now()));
-                    }
+                    // también con stems: ahí la ruta es la carpeta con los archivos
+                    self.exportado = Some((d.path.clone(), Instant::now()));
+                    self.exportado_cierre = None;
                     // Android: que aparezca ya en la música del teléfono
                     #[cfg(target_os = "android")]
                     {
@@ -1440,7 +1457,6 @@ impl StudioApp {
             ui.painter().rect_stroke(r.rect.expand(2.0 + 2.0 * k), 11, Stroke::new(1.5, ACCENT.gamma_multiply(0.25 + 0.35 * (1.0 - k))), StrokeKind::Outside);
         }
         self.tut_mark("play", r.rect);
-        let play_rect = r.rect;
         if r.on_hover_text("Reproducir / pausar (Espacio)").clicked() {
             self.toggle_play();
         }
@@ -1466,7 +1482,7 @@ impl StudioApp {
             self.set_song_mode(false);
         }
         let r = ui.add(egui::Button::selectable(self.song_mode, "SONG").min_size(Vec2::new(50.0, 28.0)));
-        self.tut_mark("song", r.rect.union(play_rect));
+        self.tut_mark("song", r.rect);
         if r.on_hover_text("Canción completa (playlist)").clicked() {
             self.set_song_mode(true);
         }
@@ -1724,7 +1740,10 @@ impl StudioApp {
             None => {
                 // botón de metal líquido; el clic abre las opciones de exportar
                 let r = boton_metal(ui, "Exportar", if compact { Vec2::new(96.0, 32.0) } else if holgado { Vec2::new(124.0, 34.0) } else { Vec2::new(106.0, 34.0) });
-                egui::Popup::menu(&r).show(|ui| desplazable(ui, |ui| self.export_menu(ui)));
+                if egui::Popup::menu(&r).show(|ui| desplazable(ui, |ui| self.export_menu(ui))).is_some() {
+                    // el tutorial pide abrir este menú
+                    self.tut_export = true;
+                }
                 self.tut_mark("export", r.rect);
             }
         }
@@ -1812,20 +1831,39 @@ impl StudioApp {
     /// «Abrir carpeta» (PC). Se va solo a los 15 s.
     fn aviso_exportado(&mut self, ctx: &egui::Context) {
         let Some((ruta, cuando)) = self.exportado.clone() else { return };
-        if cuando.elapsed().as_secs_f32() > 15.0 {
+        // entra subiendo 12 px con fundido (220 ms) y sale por el mismo borde (160 ms),
+        // a los 15 s o al tocar un botón
+        const ENTRA: f32 = 0.22;
+        const SALE: f32 = 0.16;
+        let edad = cuando.elapsed().as_secs_f32();
+        if edad > 15.0 && self.exportado_cierre.is_none() {
+            self.exportado_cierre = Some(Instant::now());
+        }
+        let sale = self.exportado_cierre.map(|c| (c.elapsed().as_secs_f32() / SALE).clamp(0.0, 1.0)).unwrap_or(0.0);
+        if sale >= 1.0 {
             self.exportado = None;
+            self.exportado_cierre = None;
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        let entra = movimiento::salida(edad / ENTRA);
+        let sale_k = sale * sale;
+        if entra < 1.0 || sale > 0.0 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         let pantalla = ctx.content_rect();
         let movil = self.plat.mobile;
         let alto = if movil { 40.0 } else { 28.0 };
         let mut cerrar = false;
+        let baja = (1.0 - entra) * 12.0 + sale_k * 12.0;
         egui::Area::new(egui::Id::new("aviso_exportado"))
             .order(egui::Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
-            .fixed_pos(Pos2::new(pantalla.center().x, pantalla.bottom() - if movil { 70.0 } else { 60.0 }))
+            .fixed_pos(Pos2::new(pantalla.center().x, pantalla.bottom() - if movil { 70.0 } else { 60.0 } + baja))
+            .interactable(sale == 0.0)
             .show(ctx, |ui| {
+                ui.multiply_opacity(entra * (1.0 - sale_k));
                 Frame::new()
                     .fill(Color32::from_gray(24))
                     .stroke(Stroke::new(1.0, ACCENT))
@@ -1836,7 +1874,7 @@ impl StudioApp {
                         ui.horizontal(|ui| {
                             let nombre = ruta.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Canción exportada").strong().color(ACCENT2));
+                                ui.label(RichText::new(if ruta.is_dir() { "Stems exportados" } else { "Canción exportada" }).strong().color(ACCENT2));
                                 ui.label(RichText::new(nombre).small());
                             });
                             ui.add_space(10.0);
@@ -1847,7 +1885,7 @@ impl StudioApp {
                             }
                             #[cfg(windows)]
                             if ui.add(egui::Button::new("Abrir carpeta").min_size(Vec2::new(110.0, alto))).clicked() {
-                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", ruta.display())).spawn();
+                                abrir_en_explorador(&ruta);
                                 cerrar = true;
                             }
                             if ui.add(egui::Button::new(RichText::new("Cerrar").small()).frame(false).min_size(Vec2::new(alto, alto))).clicked() {
@@ -1856,8 +1894,8 @@ impl StudioApp {
                         });
                     });
             });
-        if cerrar {
-            self.exportado = None;
+        if cerrar && self.exportado_cierre.is_none() {
+            self.exportado_cierre = Some(Instant::now());
         }
     }
 
@@ -2176,6 +2214,7 @@ impl StudioApp {
                 }
                 let painter = ui.painter_at(rect);
                 let steps = pat.steps.get(&id).cloned().unwrap_or_default();
+                let guia_kick = self.tut_guia_golpes(id);
                 for i in 0..n {
                     let r = Rect::from_min_size(Pos2::new(rect.left() + step_x(i), rect.top()), Vec2::new(22.0, 28.0));
                     painter.rect_filled(r, 3, if ((i % cb) / spt() as usize) % 2 == 1 { Color32::from_gray(55) } else { Color32::from_gray(46) });
@@ -2191,6 +2230,9 @@ impl StudioApp {
                     }
                     if suena {
                         painter.rect_stroke(r, 4, Stroke::new(1.5, Color32::from_white_alpha(150)), StrokeKind::Inside);
+                    }
+                    if v <= 0.0 && guia_kick.contains(&i) {
+                        self.tut_marca(ui.ctx(), &painter, r);
                     }
                 }
                 let hit = |x: f32| (0..n).find(|&i| {
@@ -2704,6 +2746,13 @@ impl StudioApp {
                     painter.rect_filled(Rect::from_min_max(Pos2::new(r.right() - 4.0, r.top() + 1.0), Pos2::new(r.right() - 1.0, r.bottom() - 1.0)), 1, Color32::from_black_alpha(130));
                     if r.width() > 34.0 {
                         painter.text(r.left_center() + Vec2::new(3.0, 0.0), Align2::LEFT_CENTER, nname(n.m), FontId::proportional(9.0), Color32::from_gray(13));
+                    }
+                }
+                // tutorial: notas marcadas que faltan poner
+                for &(s, l, m) in self.tut_guia_notas(ch) {
+                    if m >= LOW && m <= HIGH && !ns.iter().any(|n| n.s == s && n.m == m) {
+                        let r = Rect::from_min_size(Pos2::new(gx + s as f32 * cw + 1.0, row_y(m) + 1.0), Vec2::new(l as f32 * cw - 2.0, rh - 2.0));
+                        self.tut_marca(ui.ctx(), &painter, r);
                     }
                 }
                 // cabezal: siempre a la vista; al parar o al dar la vuelta vuelve animado al inicio
@@ -3437,6 +3486,9 @@ barras", FontId::proportional(9.0), Color32::from_gray(90));
                 if v == View::Mixer {
                     self.tut_mark("mixer", r.rect);
                 }
+                if v == View::Pads {
+                    self.tut_mark("pads", r.rect);
+                }
                 if r.clicked() {
                     if compact && self.view == v && v != View::Playlist {
                         // teléfono: tocar otra vez la pestaña activa la cierra y vuelve a la Playlist
@@ -3798,6 +3850,7 @@ impl eframe::App for StudioApp {
         self.barra_clip(&ctx);
         self.menu_pista(&ctx);
         self.menu_nueva_pista(&ctx);
+        self.prueba_animaciones(&ctx);
         self.aviso_exportado(&ctx);
         self.ventana_renombrar(&ctx);
         self.dialogo_guardar(&ctx);
@@ -4271,4 +4324,24 @@ pub(super) fn pos_dialogo(ctx: &egui::Context, id: egui::Id) -> Pos2 {
 fn desplazable<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
     let alto = (ui.ctx().content_rect().height() - 70.0).max(140.0);
     egui::ScrollArea::vertical().max_height(alto).auto_shrink([true, true]).show(ui, f).inner
+}
+
+/// Abre el Explorador de Windows en la carpeta de `ruta`, con el archivo ya marcado; si es una
+/// carpeta (stems), la abre. La ruta va entre comillas *después* de «/select,»: si se pasa todo
+/// como un solo argumento, Rust lo encierra entero entre comillas cuando la ruta tiene espacios y
+/// el Explorador no lo entiende (abría Documentos en vez de la carpeta de la canción).
+#[cfg(windows)]
+fn abrir_en_explorador(ruta: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let ruta = std::path::absolute(ruta).unwrap_or_else(|_| ruta.to_path_buf());
+    let texto = ruta.display().to_string().replace('/', "\\");
+    let mut cmd = std::process::Command::new("explorer");
+    if ruta.is_dir() {
+        cmd.raw_arg(format!("\"{texto}\""));
+    } else if ruta.exists() {
+        cmd.raw_arg(format!("/select,\"{texto}\""));
+    } else if let Some(padre) = ruta.parent() {
+        cmd.raw_arg(format!("\"{}\"", padre.display().to_string().replace('/', "\\")));
+    }
+    let _ = cmd.spawn();
 }

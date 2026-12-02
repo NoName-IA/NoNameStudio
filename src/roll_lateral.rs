@@ -53,12 +53,15 @@ impl StudioApp {
         self.send();
     }
 
-    /// Panel lateral del Piano Roll en la PC.
+    /// Panel lateral del Piano Roll en la PC. Al abrirlo o plegarlo se desliza como si cayera:
+    /// acelera, golpea el tope, rebota un poco y se asienta (movimiento::caer).
     pub(super) fn roll_lateral(&mut self, ui: &mut Ui, ch: u32) {
         let ancho = 232.0;
-        if !self.roll_lateral {
+        let (plegado, abierto) = (34.0, ancho + 26.0);
+        let w = movimiento::caer(ui.ctx(), egui::Id::new("roll_lateral_ancho"), if self.roll_lateral { abierto } else { plegado });
+        if !self.roll_lateral && w <= plegado + 0.5 {
             // plegado: una franja angosta con el botón para abrirlo
-            egui::Panel::left("roll_lateral_plegado").exact_size(34.0).resizable(false).frame(Frame::new().fill(PANEL2).inner_margin(Margin::same(4))).show(ui, |ui| {
+            egui::Panel::left("roll_lateral_plegado").exact_size(plegado).resizable(false).frame(Frame::new().fill(PANEL2).inner_margin(Margin::same(4))).show(ui, |ui| {
                 ui.add_space(6.0);
                 if ui.add(egui::Button::new("»").min_size(Vec2::new(26.0, 28.0))).on_hover_text("Mostrar las herramientas").clicked() {
                     self.roll_lateral = true;
@@ -66,14 +69,18 @@ impl StudioApp {
             });
             return;
         }
+        // mientras se desliza el contenido mantiene su ancho y el panel lo recorta
         egui::Panel::left("roll_lateral")
-            .exact_size(ancho + 26.0)
+            .exact_size(w.max(plegado))
             .resizable(false)
             .frame(Frame::new().fill(PANEL2).inner_margin(Margin::symmetric(12, 8)).stroke(Stroke::new(1.0, Color32::from_gray(34))))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("roll_lateral_scroll").show(ui, |ui| {
-                    ui.set_width(ancho);
-                    self.roll_lateral_contenido(ui, ch, ancho);
+                let quieto = (w - abierto).abs() < 0.5;
+                ui.add_enabled_ui(quieto || self.roll_lateral, |ui| {
+                    egui::ScrollArea::vertical().id_salt("roll_lateral_scroll").show(ui, |ui| {
+                        ui.set_width(ancho);
+                        self.roll_lateral_contenido(ui, ch, ancho);
+                    });
                 });
             });
     }

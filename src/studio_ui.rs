@@ -1426,6 +1426,9 @@ impl StudioApp {
         // cabeceras de pista más angostas en el teléfono
         let (tn, rul) = (if self.plat.mobile { 168.0 } else { 236.0 }, RUL_NUM + RUL_CAB);
         let ntr = self.p.tracks.len();
+        if self.filas_animando() {
+            ui.ctx().request_repaint();
+        }
         let filas = self.filas_pl();
         let fy = |t: u32| filas.get(t as usize).map(|f| f.0).unwrap_or(t as f32 * TH);
         let size = Vec2::new(tn + bars as f32 * bw, rul + Self::alto_pl(&filas));
@@ -4362,6 +4365,12 @@ impl StudioApp {
         }
     }
 
+    /// Al cerrar la ventana de Ajustes (engranaje, X o «Ver el tutorial ahora») se guardan.
+    pub(super) fn ajustes_guardar_al_cerrar(&mut self) {
+        self.save_settings();
+        self.msg = "Ajustes guardados.".into();
+    }
+
     pub(super) fn settings_window(&mut self, ui: &mut Ui) {
         let antes = format!("{:?}", self.settings);
         let secciones = ["General", "Audio", "Grabación", "MIDI", "Exportar", "Pantalla", "Plugins", "Metrónomo", "Teclas"];
@@ -4443,6 +4452,9 @@ impl StudioApp {
                         ui.add_space(10.0);
                         titulo(ui, "Tutorial");
                         if ui.button("Ver el tutorial ahora").clicked() {
+                            // guarda los ajustes y cierra la ventana para que no tape el tutorial
+                            self.wins.retain(|w| *w != Win::Settings);
+                            self.ajustes_guardar_al_cerrar();
                             self.tut_mostrar(0);
                         }
                     }

@@ -685,3 +685,43 @@ pub fn diatonic_chord(p: &Project, deg: u8, octave_root: i32, seventh: bool) -> 
     }
     v.into_iter().filter(|m| (0..=127).contains(m)).map(|m| m as u8).collect()
 }
+
+/// Base del tutorial: trap muy oscuro y súper básico (Fa frigio, 140 bpm). NO es una plantilla
+/// (no está en TEMPLATES): solo se usa al empezar el tutorial con un proyecto vacío. Trae puestos
+/// el clap, los hi-hats y el 808; el bombo y la melodía los pone el usuario siguiendo las marcas.
+pub fn tutorial_oscuro() -> Project {
+    let mut p = Project::empty("Mi primer beat", 140.0);
+    p.key = 5; // Fa
+    p.scale = 4; // frigia: la segunda menor (Solb) lo hace sombrío
+    p.swing = 0.05;
+    let k = add(&mut p, Inst::Kick, "Kick", 0.9);
+    let cl = add(&mut p, Inst::Clap, "Clap", 0.75);
+    let h = add(&mut p, Inst::Hat, "Hi-hat", 0.4);
+    let b = add(&mut p, Inst::Bass, "808", 0.95);
+    let w = add(&mut p, Inst::Synth, "NN Wave", 0.5);
+    apply_kit(&mut p, 5);
+    if let Some(c) = p.channel_mut(k) {
+        c.tune = -4.0;
+    }
+    if let Some(c) = p.channel_mut(cl) {
+        c.rev = 0.25;
+    }
+    if let Some(c) = p.channel_mut(b) {
+        c.comp = CompP::ducking(k);
+        c.comp.threshold = -24.0;
+        c.comp.ratio = 4.0;
+    }
+    if let Some(c) = p.channel_mut(w) {
+        c.synth = SynthP::preset(11);
+        c.rev = 0.5;
+        c.space = 0.4;
+        c.cut = 2600.0;
+    }
+    let mut pat = pattern(&mut p, "Patrón 1", 1, 0);
+    pat.steps.insert(cl, steps(16, &[8], 0.9));
+    pat.steps.insert(h, steps(16, &[0, 2, 4, 6, 8, 10, 12, 14], 0.5));
+    // 808 grave en Fa que se arrastra casi todo el compás, con un golpe a Solb al final
+    pat.notes.insert(b, vec![note(0, 10, 29, 0.95), note(13, 3, 30, 0.85)]);
+    p.patterns.push(pat);
+    p
+}

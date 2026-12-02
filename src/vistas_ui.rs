@@ -133,6 +133,9 @@ impl StudioApp {
                 if i == 3 {
                     self.tut_mark("mixer", *r);
                 }
+                if i == 4 {
+                    self.tut_mark("pads", *r);
+                }
                 let ayuda = match i {
                     0 => "Solo la Playlist (cierra la zona de abajo)".to_string(),
                     _ => format!("{n} ({k})"),
