@@ -282,17 +282,34 @@ pub(super) fn motor_dir() -> Option<PathBuf> {
         .find(|m| m.join("python").join("python.exe").is_file())
 }
 
-/// Comando de Python sin ventana negra: el del motor de la app si está; si no, el del sistema.
+/// Instalador oficial de Python (python.org) que la app baja e instala sola si la PC no tiene Python.
+#[cfg(not(target_os = "android"))]
+const PYTHON_INSTALADOR: &str = "https://www.python.org/ftp/python/3.13.15/python-3.13.15-amd64.exe";
+
+/// Carpeta donde la app instala su propio Python (solo para este usuario, sin pedir permisos de administrador).
+#[cfg(not(target_os = "android"))]
+fn python_propio_dir() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA").ok().map(|l| PathBuf::from(l).join("NoName Studio").join("python"))
+}
+
+/// Comando de Python sin ventana negra: el del motor de la app si está; si no, el que instaló la app;
+/// si no, el del sistema.
 #[cfg(not(target_os = "android"))]
 fn python() -> std::process::Command {
-    let mut c = match motor_dir() {
-        Some(m) => {
+    let propio = python_propio_dir().map(|d| d.join("python.exe")).filter(|p| p.is_file());
+    let mut c = match (motor_dir(), propio) {
+        (Some(m), _) => {
             let mut c = std::process::Command::new(m.join("python").join("python.exe"));
             // solo sus propios paquetes (nada del Python que la PC tenga instalado)
             c.arg("-s").env("PYTHONNOUSERSITE", "1").env_remove("PYTHONPATH").env_remove("PYTHONHOME");
             c
         }
-        None => std::process::Command::new("python"),
+        (None, Some(p)) => {
+            let mut c = std::process::Command::new(p);
+            c.arg("-s").env("PYTHONNOUSERSITE", "1").env_remove("PYTHONPATH").env_remove("PYTHONHOME");
+            c
+        }
+        (None, None) => std::process::Command::new("python"),
     };
     #[cfg(windows)]
     {
@@ -300,6 +317,63 @@ fn python() -> std::process::Command {
         c.creation_flags(0x0800_0000);
     }
     c
+}
+
+/// Baja el instalador de Python de python.org y lo instala en la carpeta de la app (solo este usuario,
+/// sin accesos directos ni cambios en el PATH). Va escribiendo el avance en `linea`.
+#[cfg(not(target_os = "android"))]
+fn instalar_python(linea: &Mutex<String>, ctx: &Option<egui::Context>) -> Result<(), String> {
+    let avisar = |t: String| {
+        if let Ok(mut x) = linea.lock() {
+            *x = t;
+        }
+        if let Some(c) = ctx {
+            c.request_repaint();
+        }
+    };
+    let destino = python_propio_dir().ok_or("no se encontró la carpeta de datos de Windows")?;
+    let instalador = std::env::temp_dir().join("NoNameStudio-python-instalador.exe");
+    avisar("Bajando Python de python.org…".into());
+    let agente: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).user_agent("NoNameStudio").build().into();
+    let mut r = agente.get(PYTHON_INSTALADOR).call().map_err(|e| format!("No se pudo bajar Python: {e}"))?;
+    let total: u64 = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut lector = r.body_mut().with_config().limit(500_000_000).reader();
+    let mut archivo = std::fs::File::create(&instalador).map_err(|e| format!("No se pudo guardar el instalador de Python: {e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let (mut bajado, mut ultimo) = (0u64, u64::MAX);
+    loop {
+        let n = lector.read(&mut buf).map_err(|e| format!("Se cortó la descarga de Python: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut archivo, &buf[..n]).map_err(|e| format!("No se pudo guardar el instalador de Python: {e}"))?;
+        bajado += n as u64;
+        let mb = bajado / 1_000_000;
+        if mb != ultimo {
+            ultimo = mb;
+            avisar(if total > 0 { format!("Bajando Python de python.org… {}%", bajado * 100 / total) } else { format!("Bajando Python de python.org… {mb} MB") });
+        }
+    }
+    drop(archivo);
+    if total > 0 && bajado < total {
+        return Err("La descarga de Python quedó incompleta (revisa tu conexión).".into());
+    }
+    avisar("Instalando Python (puede tardar un par de minutos)…".into());
+    let mut c = std::process::Command::new(&instalador);
+    c.args(["/quiet", "InstallAllUsers=0", "PrependPath=0", "Include_launcher=0", "InstallLauncherAllUsers=0", "Include_test=0", "Include_doc=0", "Include_tcltk=0", "Shortcuts=0", "AssociateFiles=0", "Include_pip=1"])
+        .arg(format!("TargetDir={}", destino.display()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let ok = c.status().map(|s| s.success()).unwrap_or(false);
+    let _ = std::fs::remove_file(&instalador);
+    if !ok || !destino.join("python.exe").is_file() {
+        return Err("No se pudo instalar Python.".into());
+    }
+    avisar("Python instalado. Ahora el separador con IA…".into());
+    Ok(())
 }
 
 /// Volumen medio en dB.
@@ -480,8 +554,10 @@ impl StudioApp {
                 ia.store(
                     match r {
                         Ok(s) if s.success() => 1,
-                        Ok(_) => 2,
-                        Err(_) => 3,
+                        // 1 = sys.exit(1): hay Python pero falta el paquete; otro código (p. ej. el acceso
+                        // falso de la Microsoft Store, 9009) = no hay Python de verdad
+                        Ok(s) if s.code() == Some(1) => 2,
+                        _ => 3,
                     },
                     Ordering::Relaxed,
                 );
@@ -497,14 +573,30 @@ impl StudioApp {
         }
     }
 
-    /// Instala audio-separator con pip (lo pide el usuario con el botón).
+    /// Instala audio-separator con pip (lo pide el usuario con el botón). Si no hay Python, primero baja
+    /// el instalador oficial de python.org y lo instala solo, sin ventanas.
     #[cfg(not(target_os = "android"))]
     fn separador_instalar(&mut self, solo_notas: bool) {
         let linea = Arc::new(Mutex::new("Empezando…".to_string()));
         let fin = Arc::new(Mutex::new(None));
         self.separador.instalando = Some((linea.clone(), fin.clone()));
         let ctx = self.ctx.clone();
+        let falta_python = self.separador.ia.load(Ordering::Relaxed) == 3;
         std::thread::spawn(move || {
+            if falta_python {
+                if let Err(e) = instalar_python(&linea, &ctx) {
+                    if let Ok(mut x) = linea.lock() {
+                        *x = e;
+                    }
+                    if let Ok(mut f) = fin.lock() {
+                        *f = Some(false);
+                    }
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                    return;
+                }
+            }
             // Basic Pitch pide versiones viejas de numpy y tensorflow: se instala sin ellas y corre con onnxruntime
             let mut pasos: Vec<Vec<&str>> = vec![];
             if !solo_notas {
@@ -873,7 +965,7 @@ impl StudioApp {
             }
             1 => {}
             _ => {
-                let txt = if ia == 3 { "Para la separación con IA hace falta Python (python.org) y el paquete audio-separator." } else { "El separador con IA (audio-separator) no está instalado." };
+                let txt = if ia == 3 { "Para la separación con IA hace falta Python y el paquete audio-separator: la app los baja e instala sola." } else { "El separador con IA (audio-separator) no está instalado." };
                 ui.label(RichText::new(txt).small().color(ACCENT2));
                 if let Some((linea, fin)) = self.separador.instalando.clone() {
                     let terminado = fin.lock().ok().and_then(|f| *f);
@@ -886,12 +978,15 @@ impl StudioApp {
                         }
                         Some(ok) => {
                             self.separador.instalando = None;
-                            self.msg = if ok { "Separador con IA instalado.".into() } else { "No se pudo instalar el separador con IA (revisa tu conexión y que Python esté instalado).".into() };
+                            self.msg = if ok { "Separador con IA instalado.".into() } else { format!("No se pudo instalar el separador con IA: {} (revisa tu conexión).", linea.lock().map(|l| l.clone()).unwrap_or_default()) };
                             self.separador_revisar();
                         }
                     }
-                } else if ia == 2 && ui.add(egui::Button::new("Instalar el separador con IA (baja unos 300 MB de Internet)").min_size(Vec2::new(0.0, alto))).clicked() {
-                    self.separador_instalar(false);
+                } else {
+                    let boton = if ia == 3 { "Instalar Python y el separador con IA (baja unos 330 MB de Internet)" } else { "Instalar el separador con IA (baja unos 300 MB de Internet)" };
+                    if ui.add(egui::Button::new(boton).min_size(Vec2::new(0.0, alto))).on_hover_text(if ia == 3 { PYTHON_INSTALADOR } else { "" }).clicked() {
+                        self.separador_instalar(false);
+                    }
                 }
             }
         }

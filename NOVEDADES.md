@@ -6,6 +6,11 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.4
+
+### Separador con IA
+- Si la PC no tiene Python, ya no hace falta ir a python.org: el botón «Instalar Python y el separador con IA» baja el instalador oficial e instala todo solo, sin ventanas ni permisos de administrador.
+
 ## 1.2.3
 
 ### Tutorial
