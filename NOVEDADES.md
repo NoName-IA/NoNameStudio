@@ -6,6 +6,12 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.5
+
+### Separador con IA
+- Arreglado «Getting requirements to build wheel: finished with status 'error'» en PCs que ya tenían otra versión de Python: la app ya no usa el Python de la PC, sino uno propio que baja de python.org (sin instalador, sin ventanas, sin permisos de administrador y sin tocar el Python que ya tengas).
+- Si la instalación falla, el aviso muestra el error real en vez de «revisa tu conexión».
+
 ## 1.2.4
 
 ### Separador con IA

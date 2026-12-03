@@ -149,7 +149,10 @@ impl StudioApp {
         if !self.actualiz.auto {
             self.actualiz.auto = true;
             #[cfg(not(target_os = "android"))]
-            actualizar::limpiar();
+            {
+                actualizar::limpiar();
+                actualizar::accesos_directos();
+            }
             // primera vez con esta versión: sus novedades
             self.novedades_al_abrir();
             // NN_SIN_ACTUALIZAR=1: no buscar (pruebas)

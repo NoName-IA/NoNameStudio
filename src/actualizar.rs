@@ -118,6 +118,79 @@ pub fn limpiar() {
     }
 }
 
+/// Script que deja los accesos directos de la app (escritorio, menú Inicio y barra de tareas) apuntando
+/// a este .exe: si una versión nueva se abre desde otra carpeta (p. ej. Descargas), el acceso directo
+/// viejo deja de abrir la versión vieja. En el escritorio quita los repetidos. Si no hay ninguno y es la
+/// primera vez, crea uno.
+#[cfg(windows)]
+const SCRIPT_ACCESOS: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$exe = $env:NN_EXE
+$sh = New-Object -ComObject WScript.Shell
+$esc = [Environment]::GetFolderPath('Desktop')
+$lnks = @()
+$lnks += Get-ChildItem -LiteralPath $esc -Filter *.lnk
+$lnks += Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Recurse -Filter *.lnk
+$lnks += Get-ChildItem -LiteralPath "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar" -Filter *.lnk
+$hay = 0; $enEsc = 0; $cambios = 0
+foreach ($l in $lnks) {
+    if (-not $l) { continue }
+    $s = $sh.CreateShortcut($l.FullName)
+    if ([IO.Path]::GetFileName($s.TargetPath) -notmatch '^NoNameStudio( \(\d+\))?\.exe$') { continue }
+    $hay++
+    if ($l.DirectoryName -eq $esc) {
+        $enEsc++
+        if ($enEsc -gt 1) { Remove-Item -LiteralPath $l.FullName; $cambios++; continue }
+    }
+    if ($s.TargetPath -ne $exe -or $s.IconLocation -ne "$exe,0") {
+        $s.TargetPath = $exe; $s.WorkingDirectory = Split-Path $exe; $s.IconLocation = "$exe,0"; $s.Save(); $cambios++
+    }
+}
+if ($hay -eq 0 -and $env:NN_CREAR -eq '1') {
+    $s = $sh.CreateShortcut((Join-Path $esc 'NoName Studio.lnk'))
+    $s.TargetPath = $exe; $s.WorkingDirectory = Split-Path $exe; $s.IconLocation = "$exe,0"; $s.Save(); $cambios++
+}
+# que Windows vuelva a dibujar los iconos (si no, a veces queda el viejo)
+if ($cambios -gt 0) { & "$env:SystemRoot\System32\ie4uinit.exe" -show }
+"#;
+
+/// Al abrir la app: pone sus accesos directos apuntando a este .exe (en otro hilo). Una versión más vieja
+/// que la última que lo hizo no los toca, y tampoco las pruebas desde `target\`.
+#[cfg(not(target_os = "android"))]
+pub fn accesos_directos() {
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let ruta = exe.to_string_lossy().to_string();
+        let nombre = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ruta.to_lowercase().contains("\target\\") || !nombre.starts_with("nonamestudio") || nombre.contains("viejo") || nombre.contains("nuevo") || nombre.contains("piano") {
+            return;
+        }
+        let Ok(local) = std::env::var("LOCALAPPDATA") else { return };
+        let carpeta = std::path::PathBuf::from(local).join("NoName Studio");
+        let marca = carpeta.join("acceso_directo.txt");
+        let anterior = std::fs::read_to_string(&marca).ok().map(|t| t.trim().to_string());
+        let actual = version_actual();
+        if anterior.as_deref().is_some_and(|v| es_mas_nueva(v, actual)) {
+            return;
+        }
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT_ACCESOS])
+            .env("NN_EXE", &ruta)
+            .env("NN_CREAR", if anterior.is_none() { "1" } else { "0" })
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        if c.status().is_ok_and(|s| s.success()) {
+            let _ = std::fs::create_dir_all(&carpeta);
+            let _ = std::fs::write(&marca, actual);
+        }
+    });
+}
+
 /// Baja el .exe nuevo junto al actual. `avance` recibe 0..1.
 #[cfg(not(target_os = "android"))]
 pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<std::path::PathBuf, String> {
