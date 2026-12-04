@@ -407,7 +407,11 @@ impl StudioApp {
 
     /// Deja un audio recién creado listo para sonar.
     pub(super) fn registrar(&mut self, name: &str, b: Buf) {
-        let b = Arc::new(b);
+        self.registrar_arc(name, Arc::new(b));
+    }
+
+    /// Igual que `registrar`, con el audio ya compartido (sin copiarlo).
+    pub(super) fn registrar_arc(&mut self, name: &str, b: Arc<Buf>) {
         self.wave_peaks.insert(name.to_string(), (Arc::new(b.peaks(4000)), b.secs()));
         self.files.insert(name.to_string(), b.clone());
         self.cmd(Cmd::File { key: name.to_string(), buf: Some(b) });

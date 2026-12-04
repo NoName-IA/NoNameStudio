@@ -417,11 +417,16 @@ impl Instalacion {
     }
 }
 
-/// Lo que vuelve del hilo.
+/// Una pista separada, guardada y lista para la Playlist (llega apenas sale, sin esperar a las demás).
+pub(super) struct PistaLista {
+    pub tipo: String,
+    pub archivo: String,
+    pub audio: Arc<Buf>,
+}
+
+/// Lo que vuelve del hilo al terminar (las pistas ya llegaron antes, una por una).
 pub(super) struct Separado {
     pub cancion: String,
-    /// (tipo, archivo guardado, audio)
-    pub pistas: Vec<(String, String, Buf)>,
     /// pistas casi en silencio que se saltaron
     pub vacias: Vec<String>,
     pub recreacion: Option<Recreacion>,
@@ -440,6 +445,8 @@ pub(super) struct Separado {
 #[derive(Clone, Default)]
 pub(super) struct Resumen {
     pub pistas: Vec<u32>,
+    /// clips de las pistas separadas y cuántos segundos dura cada audio (para alinearlos al final)
+    pub clips: Vec<(u32, f32)>,
     pub recreacion: Option<u32>,
     pub texto: String,
 }
@@ -772,7 +779,8 @@ fn carpeta_modelos(datos: &Path) -> PathBuf {
 
 /// Corre la separación con IA. Devuelve (tipo, ruta) de cada pista.
 #[cfg(not(target_os = "android"))]
-fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Trabajo) -> Result<Vec<(String, PathBuf)>, String> {
+/// `listo` recibe cada archivo apenas el script lo termina (la voz sale antes que los instrumentos).
+fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Trabajo, listo: &mut dyn FnMut(&str, &Path)) -> Result<Vec<(String, PathBuf)>, String> {
     let carpeta = datos.join("separador");
     let _ = std::fs::create_dir_all(&carpeta);
     let script = carpeta.join("separar.py");
@@ -892,6 +900,7 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
                 barra.store(0, Ordering::Relaxed);
             } else if let Some(r) = l.strip_prefix("ARCHIVO ") {
                 if let Some((tipo, ruta)) = r.split_once(' ') {
+                    listo(tipo, Path::new(ruta));
                     archivos.push((tipo.to_string(), PathBuf::from(ruta)));
                 }
             } else if let Some(r) = l.strip_prefix("ERROR ") {
@@ -910,6 +919,7 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
                 while let Ok(l) = rx.try_recv() {
                     if let Some(r) = l.strip_prefix("ARCHIVO ") {
                         if let Some((tipo, ruta)) = r.split_once(' ') {
+                            listo(tipo, Path::new(ruta));
                             archivos.push((tipo.to_string(), PathBuf::from(ruta)));
                         }
                     } else if let Some(r) = l.strip_prefix("ERROR ") {
@@ -1079,11 +1089,20 @@ impl StudioApp {
         self.separador.resumen = None;
         let (calidad, pistas, recrear) = (self.separador.calidad, self.separador.pistas, self.separador.recrear);
         let notas_ia = recrear && self.separador.instrumentos && self.separador.usar_notas && self.separador.notas.load(Ordering::Relaxed) == 1;
-        let letra = (self.separador.sacar_letra && self.separador.letra.load(Ordering::Relaxed) == 1).then(|| IDIOMAS_LETRA[self.separador.idioma_letra as usize % IDIOMAS_LETRA.len()].0);
+        // la letra se pide aunque todavía se esté revisando si está instalado: el hilo espera la respuesta
+        // (antes, separar apenas abierta la ventana salía sin letra y sin avisar)
+        let letra = (self.separador.sacar_letra && self.separador.letra.load(Ordering::Relaxed) != 2).then(|| (IDIOMAS_LETRA[self.separador.idioma_letra as usize % IDIOMAS_LETRA.len()].0, self.separador.letra.clone()));
         let tx = self.file_tx.clone();
         let ctx = self.ctx.clone();
+        let (tx2, ctx2) = (tx.clone(), ctx.clone());
+        let avisar = move |p: PistaLista| {
+            let _ = tx2.send(FileMsg::SepPista(p));
+            if let Some(c) = &ctx2 {
+                c.request_repaint();
+            }
+        };
         std::thread::spawn(move || {
-            let r = separar_todo(&datos, &ruta, calidad, pistas, recrear, notas_ia, letra, &hilo);
+            let r = separar_todo(&datos, &ruta, calidad, pistas, recrear, notas_ia, letra, &hilo, &avisar);
             let _ = tx.send(FileMsg::Separado(r));
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -1155,12 +1174,60 @@ impl StudioApp {
     }
 
     /// Llegó el resultado: pistas a la Playlist, tempo y tono, y la recreación.
+    /// Primera fila libre de la Playlist (debajo de todo lo que ya hay).
+    fn fila_libre(&self) -> u32 {
+        self.p
+            .playlist
+            .iter()
+            .map(|c| c.track + 1)
+            .chain(self.p.audio_clips.iter().map(|c| c.track + 1))
+            .chain(self.p.autos.iter().map(|c| c.track + 1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Una pista separada que acaba de salir: va a la Playlist enseguida, sin esperar a las demás
+    /// (al final, si se recrea, se alinea al compás).
+    pub(super) fn pista_separada(&mut self, p: PistaLista) {
+        if self.separador.resumen.is_none() {
+            // un solo «deshacer» para lo que deje esta separación
+            self.snap();
+            self.separador.resumen = Some(Resumen::default());
+        }
+        let secs = p.audio.secs();
+        self.registrar_arc(&p.archivo, p.audio);
+        let ch = self.p.new_id();
+        let mut canal = Channel::new(ch, Inst::Audio);
+        canal.name = nombre_pista(&p.tipo).to_string();
+        let canal_id = if self.p.channels.len() < crate::engine::MAX_CH {
+            self.p.channels.push(canal);
+            ch
+        } else {
+            self.p.channels.iter().find(|c| c.inst == Inst::Audio).map(|c| c.id).unwrap_or(ch)
+        };
+        let track = self.fila_libre();
+        self.ensure_tracks(track + 1);
+        self.p.tracks[track as usize] = nombre_pista(&p.tipo).to_string();
+        let len = (secs.max(0.1) / self.p.step_secs() as f32).ceil().max(1.0) as u32;
+        let id = self.p.new_id();
+        self.p.audio_clips.push(AudioClip { id, ch: canal_id, track, start: 0, len, off: 0.0, takes: vec![p.archivo], active: 0, gain: 1.0, pitch: 0.0, bpm: 0.0, fade_in: 0.0, fade_out: 0.0, reverse: false });
+        if let Some(r) = self.separador.resumen.as_mut() {
+            r.pistas.push(track);
+            r.clips.push((id, secs));
+        }
+        self.cambios = true;
+        self.song_mode = true;
+        self.msg = format!("«{}» ya está en la Playlist; se sigue separando lo demás…", nombre_pista(&p.tipo));
+        self.send();
+    }
+
     pub(super) fn separado_listo(&mut self, r: Result<Separado, String>) {
         self.separador.trabajo = None;
         let s = match r {
             Ok(s) => s,
             Err(e) => {
-                self.msg = if e == "cancelado" { "Separación cancelada.".into() } else { format!("No se pudo separar: {e}") };
+                let quedaron = if self.separador.resumen.as_ref().is_some_and(|r| !r.pistas.is_empty()) { " Las pistas que ya estaban listas quedaron en la Playlist." } else { "" };
+                self.msg = if e == "cancelado" { format!("Separación cancelada.{quedaron}") } else { format!("No se pudo separar: {e}.{quedaron}") };
                 return;
             }
         };
@@ -1182,39 +1249,16 @@ impl StudioApp {
             }
             extra = format!(" · {:.2} bpm · {}", p.bpm, self.p.key_label());
         }
+        // las pistas separadas ya están en la Playlist: con el tempo nuevo se alinean al compás
         let ss = self.p.step_secs() as f32;
-        // las pistas nuevas van debajo de todo lo que ya hay
-        let usada = self
-            .p
-            .playlist
-            .iter()
-            .map(|c| c.track + 1)
-            .chain(self.p.audio_clips.iter().map(|c| c.track + 1))
-            .chain(self.p.autos.iter().map(|c| c.track + 1))
-            .max()
-            .unwrap_or(0);
-        let mut resumen = Resumen::default();
-        let mut track = usada;
-        for (tipo, archivo, buf) in s.pistas.into_iter() {
-            let secs = buf.secs();
-            self.registrar(&archivo, buf);
-            let ch = self.p.new_id();
-            let mut canal = Channel::new(ch, Inst::Audio);
-            canal.name = nombre_pista(&tipo).to_string();
-            let canal_id = if self.p.channels.len() < crate::engine::MAX_CH {
-                self.p.channels.push(canal);
-                ch
-            } else {
-                self.p.channels.iter().find(|c| c.inst == Inst::Audio).map(|c| c.id).unwrap_or(ch)
-            };
-            self.ensure_tracks(track + 1);
-            self.p.tracks[track as usize] = nombre_pista(&tipo).to_string();
-            let len = (((secs - off).max(0.1)) / ss).ceil().max(1.0) as u32;
-            let id = self.p.new_id();
-            self.p.audio_clips.push(AudioClip { id, ch: canal_id, track, start: 0, len, off, takes: vec![archivo], active: 0, gain: 1.0, pitch: 0.0, bpm: 0.0, fade_in: 0.0, fade_out: 0.0, reverse: false });
-            resumen.pistas.push(track);
-            track += 1;
+        let mut resumen = self.separador.resumen.take().unwrap_or_default();
+        for &(id, secs) in &resumen.clips {
+            if let Some(c) = self.p.audio_clips.iter_mut().find(|c| c.id == id) {
+                c.off = off;
+                c.len = (((secs - off).max(0.1)) / ss).ceil().max(1.0) as u32;
+            }
         }
+        let track = self.fila_libre();
         // sonidos sacados de la canción
         let mut sonidos: Vec<(String, String)> = vec![];
         for (tp, archivo, buf) in s.muestras.into_iter() {
@@ -1611,7 +1655,7 @@ impl StudioApp {
 /// Todo el trabajo pesado (en otro hilo).
 #[allow(unused_variables)]
 #[allow(clippy::too_many_arguments)]
-fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: bool, notas_ia: bool, letra: Option<&'static str>, t: &Trabajo) -> Result<Separado, String> {
+fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: bool, notas_ia: bool, letra: Option<(&'static str, Arc<AtomicU8>)>, t: &Trabajo, avisar: &dyn Fn(PistaLista)) -> Result<Separado, String> {
     let set = |txt: &str| {
         if let Ok(mut e) = t.etapa.lock() {
             *e = txt.to_string();
@@ -1619,7 +1663,27 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
     };
     let mezcla = media::decode(ruta)?;
     let cancion = ruta.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Canción".into());
-    let mut crudas: Vec<(String, Buf)> = vec![];
+    let dir = datos.join("audio");
+    let _ = std::fs::create_dir_all(&dir);
+    // cada pista se guarda y va a la Playlist apenas sale; las que casi no suenan se saltan
+    let mut crudas: Vec<(String, Arc<Buf>)> = vec![];
+    let mut vacias: Vec<String> = vec![];
+    let mut entregar = |tipo: &str, b: Buf, mostrar: bool, crudas: &mut Vec<(String, Arc<Buf>)>| -> Result<(), String> {
+        if !mostrar {
+            crudas.push((tipo.to_string(), Arc::new(b)));
+            return Ok(());
+        }
+        if rms_db(&b) < -50.0 {
+            vacias.push(nombre_pista(tipo).to_string());
+            return Ok(());
+        }
+        let name = super::herramientas_ui::nombre_libre(&dir, &format!("{cancion} - {}", nombre_pista(tipo)));
+        media::write_wav(&dir.join(&name), &b).map_err(|e| e.to_string())?;
+        let b = Arc::new(b);
+        crudas.push((tipo.to_string(), b.clone()));
+        avisar(PistaLista { tipo: tipo.to_string(), archivo: name, audio: b });
+        Ok(())
+    };
     let motor;
     if calidad < 3 {
         #[cfg(not(target_os = "android"))]
@@ -1628,17 +1692,29 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
             let _ = std::fs::create_dir_all(&carpeta);
             let entrada = carpeta.join("entrada.wav");
             media::write_wav(&entrada, &mezcla).map_err(|e| e.to_string())?;
-            let archivos = separar_ia(datos, &entrada, ["max", "alta", "rapida"][calidad as usize], pistas, t)?;
-            set("Leyendo las pistas separadas…");
-            for (tipo, p) in archivos {
-                crudas.push((tipo, media::decode(&p)?));
+            let mut fallo: Option<String> = None;
+            {
+                let mut listo = |tipo: &str, p: &Path| {
+                    if fallo.is_some() {
+                        return;
+                    }
+                    // con 2 pistas en «rápida» el instrumental se arma al final con lo que no es voz
+                    let mostrar = pistas != 2 || matches!(tipo, "vocals" | "instrumental");
+                    if let Err(e) = media::decode(p).and_then(|b| entregar(tipo, b, mostrar, &mut crudas)) {
+                        fallo = Some(e);
+                    }
+                };
+                separar_ia(datos, &entrada, ["max", "alta", "rapida"][calidad as usize], pistas, t, &mut listo)?;
+            }
+            if let Some(e) = fallo {
+                return Err(e);
             }
             // rápida con 2 pistas: el instrumental es la suma de lo que no es voz
             if pistas == 2 && !crudas.iter().any(|c| c.0 == "instrumental") {
-                let resto: Vec<&Buf> = crudas.iter().filter(|c| c.0 != "vocals").map(|c| &c.1).collect();
-                if let Some(s) = sumar(&resto) {
+                let resto: Vec<&Buf> = crudas.iter().filter(|c| c.0 != "vocals").map(|c| &*c.1).collect();
+                if let Some(suma) = sumar(&resto) {
                     crudas.retain(|c| c.0 == "vocals");
-                    crudas.push(("instrumental".into(), s));
+                    entregar("instrumental", suma, true, &mut crudas)?;
                 }
             }
             motor = ["IA (Mel-Band RoFormer + Demucs ft)", "IA (Mel-Band RoFormer + Demucs)", "IA (Demucs)"][calidad as usize];
@@ -1654,29 +1730,19 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
         let res = analisis::separar(&mezcla, modo, &mut |f| prog.store((f * 1000.0) as u32, Ordering::Relaxed));
         let tipos: &[&str] = if pistas == 2 { &["vocals", "instrumental"] } else { &["vocals", "drums", "bass", "other"] };
         for (tp, b) in tipos.iter().zip(res) {
-            crudas.push((tp.to_string(), b));
+            entregar(tp, b, true, &mut crudas)?;
         }
         motor = "el separador clásico";
     }
     if t.cancelar.load(Ordering::Relaxed) {
         return Err("cancelado".into());
     }
-    // orden de siempre y fuera las que no suenan
-    let orden = ["vocals", "drums", "bass", "guitar", "piano", "other", "instrumental"];
-    crudas.sort_by_key(|c| orden.iter().position(|o| *o == c.0).unwrap_or(9));
-    let mut vacias = vec![];
-    crudas.retain(|(tp, b)| {
-        let vacia = rms_db(b) < -50.0;
-        if vacia {
-            vacias.push(nombre_pista(tp).to_string());
-        }
-        !vacia
-    });
+    set("Las pistas ya están en la Playlist; sigue lo demás…");
     // recreación
     let mut leidas: Vec<(String, recrear::NotasIa)> = vec![];
     #[cfg(not(target_os = "android"))]
     if recrear && notas_ia {
-        let con_notas: Vec<(&str, &Buf)> = crudas.iter().filter(|c| matches!(c.0.as_str(), "vocals" | "guitar" | "piano" | "other" | "instrumental")).map(|c| (c.0.as_str(), &c.1)).collect();
+        let con_notas: Vec<(&str, &Buf)> = crudas.iter().filter(|c| matches!(c.0.as_str(), "vocals" | "guitar" | "piano" | "other" | "instrumental")).map(|c| (c.0.as_str(), &*c.1)).collect();
         leidas = leer_notas_ia(datos, &con_notas, t);
         if t.cancelar.load(Ordering::Relaxed) {
             return Err("cancelado".into());
@@ -1686,8 +1752,14 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
     #[cfg_attr(target_os = "android", allow(unused_mut))]
     let (mut letra_out, mut letra_error) = (None, None);
     #[cfg(not(target_os = "android"))]
-    if let Some(idioma) = letra {
+    if let Some((idioma, estado)) = letra {
+        // si al empezar todavía se revisaba si está instalado, se espera la respuesta
+        let desde = Instant::now();
+        while estado.load(Ordering::Relaxed) == 0 && !t.cancelar.load(Ordering::Relaxed) && desde.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
         match crudas.iter().find(|c| c.0 == "vocals") {
+            Some(_) if estado.load(Ordering::Relaxed) != 1 => letra_error = Some("falta la descarga para sacar la letra (está en esta ventana)".to_string()),
             Some(v) => match leer_letra(datos, &v.1, idioma, t) {
                 Ok((_, l)) if l.is_empty() => letra_error = Some("no se entendió ninguna palabra".to_string()),
                 Ok(r) => letra_out = Some(r),
@@ -1699,26 +1771,16 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
     }
     let recreacion = if recrear {
         set("Escuchando el tempo y las notas, y eligiendo los instrumentos que más se parecen…");
-        let bateria = crudas.iter().find(|c| c.0 == "drums").map(|c| &c.1);
+        let bateria = crudas.iter().find(|c| c.0 == "drums").map(|c| &*c.1);
         let fuentes: Vec<recrear::Fuente> = crudas
             .iter()
             .filter(|c| c.0 != "drums")
-            .map(|c| recrear::Fuente { tipo: c.0.as_str(), audio: &c.1, notas_ia: leidas.iter().find(|l| l.0 == c.0).map(|l| &l.1) })
+            .map(|c| recrear::Fuente { tipo: c.0.as_str(), audio: &*c.1, notas_ia: leidas.iter().find(|l| l.0 == c.0).map(|l| &l.1) })
             .collect();
         recrear::recrear(&mezcla, bateria, &fuentes)
     } else {
         None
     };
-    // guardar las pistas en la carpeta de audio del estudio
-    set("Guardando las pistas…");
-    let dir = datos.join("audio");
-    let _ = std::fs::create_dir_all(&dir);
-    let mut pistas_out = vec![];
-    for (tp, b) in crudas {
-        let name = super::herramientas_ui::nombre_libre(&dir, &format!("{cancion} - {}", nombre_pista(&tp)));
-        media::write_wav(&dir.join(&name), &b).map_err(|e| e.to_string())?;
-        pistas_out.push((tp, name, b));
-    }
     // los sonidos sacados de la canción (bombo, caja, hi-hat y bajo) también quedan como archivos
     let mut muestras = vec![];
     if let Some(r) = &recreacion {
@@ -1731,7 +1793,7 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
             }
         }
     }
-    Ok(Separado { cancion, pistas: pistas_out, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string(), letra: letra_out, letra_error })
+    Ok(Separado { cancion, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string(), letra: letra_out, letra_error })
 }
 
 // ============================ animaciones ============================

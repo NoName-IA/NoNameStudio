@@ -6,6 +6,15 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.9
+
+### Separar y recrear
+- Cada pista separada aparece en la Playlist apenas está lista (la voz primero), sin esperar a que termine todo. Al final, si recreas la canción, se alinean solas al compás.
+- La letra ya no se queda sin sacar si le das a «Separar» apenas abres la ventana.
+
+### Reproducir
+- Pausa de verdad: si pausas mientras suena, al darle play sigue desde ahí. El cuadrito (detener) para y vuelve al principio de la canción.
+
 ## 1.2.8
 
 ### Actualizaciones

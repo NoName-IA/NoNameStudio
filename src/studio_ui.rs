@@ -272,6 +272,8 @@ pub(super) enum FileMsg {
     AutoMix(Vec<(u32, f32, [f32; 3])>),
     /// loops analizados para la Paleta
     Paleta(Vec<super::paleta_ui::ItemPaleta>),
+    /// una pista separada que ya está lista (va a la Playlist sin esperar a las demás)
+    SepPista(super::separador_ui::PistaLista),
     /// canción separada (y recreada)
     Separado(Result<super::separador_ui::Separado, String>),
     /// letra sacada otra vez de la voz ya separada: (idioma, líneas) y segundos a restar
@@ -497,6 +499,7 @@ impl StudioApp {
                 FileMsg::Congelado(ch, r) => self.congelado_listo(ch, r),
                 FileMsg::AutoMix(m) => self.automix_listo(m),
                 FileMsg::Paleta(v) => self.paleta_lista(v),
+                FileMsg::SepPista(p) => self.pista_separada(p),
                 FileMsg::Separado(r) => self.separado_listo(r),
                 FileMsg::LetraSola(r, corrido) => self.letra_sola_lista(r, corrido),
                 FileMsg::Armonia(id, que, r) => match r {

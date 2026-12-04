@@ -55,7 +55,7 @@ impl StudioApp {
                     self.toggle_play();
                 }
                 if icon_button(ui, Ic::Stop, Vec2::new(40.0, 30.0), false, None).clicked() {
-                    self.stop();
+                    self.detener_al_inicio();
                 }
                 for (modo, t) in [(false, "PAT"), (true, "SONG")] {
                     if ui.add(egui::Button::selectable(self.song_mode == modo, t)).clicked() {

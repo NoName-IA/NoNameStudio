@@ -252,6 +252,8 @@ pub struct StudioApp {
     pl_org: Pos2,
     pl_rect: Option<Rect>,
     play_from: u32,
+    /// paso donde se pausó (de la canción o del patrón), para seguir desde ahí
+    pausa: Option<u32>,
     #[cfg(not(target_os = "android"))]
     midi_conn: Option<crate::midi::input::Conn>,
     midi_tx: mpsc::Sender<crate::midi::Live>,
@@ -600,6 +602,7 @@ impl StudioApp {
             pl_org: Pos2::ZERO,
             pl_rect: None,
             play_from: 0,
+            pausa: None,
             #[cfg(not(target_os = "android"))]
             midi_conn: None,
             midi_tx,
@@ -975,10 +978,14 @@ impl StudioApp {
         if self.rec_track.is_some() {
             self.rec_track_stop();
         } else if self.playing() {
-            self.stop()
+            self.pausar()
         } else {
+            let pausa = self.pausa.take();
             let from = if !self.song_mode {
-                0
+                pausa.unwrap_or(0)
+            } else if pausa.is_some_and(|p| p == self.play_from) {
+                // sigue donde se pausó (si no se movió el cabezal mientras tanto)
+                self.play_from
             } else if self.view == View::Roll && self.roll_es_completo() {
                 // en el Piano Roll el cabezal arranca en el inicio del patrón que editas
                 // (su primera aparición en la canción)
@@ -990,7 +997,34 @@ impl StudioApp {
             self.play(from)
         }
     }
+    /// Pausa: para la música y deja el cabezal donde iba; el play sigue desde ahí.
+    fn pausar(&mut self) {
+        let pos = self.status.pos().max(0.0);
+        self.stop();
+        if self.rec_track.is_some() {
+            return;
+        }
+        let paso = if self.song_mode {
+            self.play_from = pos.floor() as u32;
+            self.play_from
+        } else {
+            pos.floor() as u32 % (self.cur_pat().bars * 16).max(1)
+        };
+        self.pausa = Some(paso);
+        self.msg = "En pausa.".into();
+    }
+    /// El cuadrito: para la música y vuelve al principio de la canción.
+    fn detener_al_inicio(&mut self) {
+        let grabando = self.rec_track.is_some();
+        self.stop();
+        if grabando {
+            return;
+        }
+        self.play_from = 0;
+        self.pausa = None;
+    }
     fn set_song_mode(&mut self, song: bool) {
+        self.pausa = None;
         self.song_mode = song;
         if self.playing() {
             self.play(0);
@@ -1347,7 +1381,7 @@ impl StudioApp {
             }
         }
         if t(self, "detener") {
-            self.stop();
+            self.detener_al_inicio();
         }
         if t(self, "grabar") {
             if self.rec_track.is_some() { self.rec_track_stop() } else { self.rec_track_start() }
@@ -1474,8 +1508,8 @@ impl StudioApp {
         if r.on_hover_text("Reproducir / pausar (Espacio)").clicked() {
             self.toggle_play();
         }
-        if icon_button(ui, Ic::Stop, Vec2::new(40.0, 28.0), false, None).on_hover_text("Detener").clicked() {
-            self.stop();
+        if icon_button(ui, Ic::Stop, Vec2::new(40.0, 28.0), false, None).on_hover_text("Detener y volver al principio").clicked() {
+            self.detener_al_inicio();
         }
         let recording = self.rec_track.is_some() || self.rec.is_some();
         if icon_button(ui, Ic::Rec, Vec2::new(36.0, 28.0), recording, if recording { Some(RED) } else { None }).on_hover_text("Grabar audio en la pista seleccionada (Ctrl+R). Con Bucle: una toma por vuelta. Con Punch: solo la región.").clicked() {
@@ -1520,7 +1554,8 @@ impl StudioApp {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&rf));
         }
         // LCD
-        let s = if playing { self.status.pos().max(0.0) as u64 } else { 0 };
+        // parado, marca donde arrancará el play (en pausa, donde quedó)
+        let s = if playing { self.status.pos().max(0.0) as u64 } else if self.song_mode { self.play_from as u64 } else { self.pausa.unwrap_or(0) as u64 };
         let (cb, tb) = (spb() as u64, spt() as u64);
         let lcd = format!("{:03}:{}:{:02}", s / cb + 1, (s % cb) / tb + 1, s % tb + 1);
         Frame::new().fill(Color32::from_gray(12)).corner_radius(5).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {

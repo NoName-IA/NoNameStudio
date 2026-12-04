@@ -184,6 +184,8 @@ impl StudioApp {
                     self.separador.ia.store(1, Ordering::Relaxed);
                     // NN_SEP_NOTAS=1: leer las notas con Basic Pitch
                     self.separador.notas.store(if std::env::var("NN_SEP_NOTAS").is_ok() { 1 } else { 2 }, Ordering::Relaxed);
+                    // NN_SEP_LETRA=1: sacar también la letra (con faster-whisper)
+                    self.separador.letra.store(if std::env::var("NN_SEP_LETRA").is_ok() { 1 } else { 2 }, Ordering::Relaxed);
                     self.separador.revisado = true;
                     self.separador_empezar();
                     // NN_SEP_DESCARGA=1: como si bajara el modelo de IA (para ver la animación)
