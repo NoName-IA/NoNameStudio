@@ -73,6 +73,8 @@ mod movimiento;
 use vistas_ui::AnimVistas;
 #[path = "separador_ui.rs"]
 mod separador_ui;
+#[path = "karaoke_ui.rs"]
+mod karaoke_ui;
 use separador_ui::Separador;
 #[path = "rack_orden.rs"]
 mod rack_orden;
@@ -390,6 +392,14 @@ pub struct StudioApp {
     elegir_cache: Option<(PathBuf, Vec<(String, PathBuf, bool)>)>,
     /// panel lateral de letras y notas
     letras_panel: bool,
+    /// pestaña del panel: 0 = notas, 1 = letra
+    letras_tab: u8,
+    /// karaoke encendido en la pestaña Letra: la letra se ilumina y se sigue mientras suena
+    letras_karaoke: bool,
+    /// línea del karaoke que sonaba en el cuadro anterior (para seguirla al cambiar)
+    karaoke_ultima: Option<usize>,
+    /// fuente en negrita del karaoke: 0 = sin cargar, 1 = cargando, 2 = lista, 3 = no hay
+    negrita: u8,
     /// editor Retune abierto (y clip que se está analizando)
     retune: Option<Retune>,
     retune_cargando: Option<u32>,
@@ -680,6 +690,10 @@ impl StudioApp {
             filas_anim: None,
             elegir_cache: None,
             letras_panel: false,
+            letras_tab: 0,
+            letras_karaoke: false,
+            karaoke_ultima: None,
+            negrita: 0,
             retune: None,
             retune_cargando: None,
             similares: None,
@@ -3605,6 +3619,54 @@ barras", FontId::proportional(9.0), Color32::from_gray(90));
 }
 
 impl eframe::App for StudioApp {
+    /// Prueba: NN_CLICS="x,y@segundos;x,y@segundos" hace clics de mentira (sin mover el mouse real) en
+    /// esos puntos de la ventana cuando pasan esos segundos desde que abrió la app.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        use std::sync::{Mutex, OnceLock};
+        static CLICS: OnceLock<Option<Mutex<(Instant, Vec<(Pos2, f64)>, usize, u8)>>> = OnceLock::new();
+        let Some(m) = CLICS.get_or_init(|| {
+            let t = std::env::var("NN_CLICS").ok()?;
+            let v = t
+                .split(';')
+                .filter_map(|c| {
+                    let (p, s) = c.split_once('@')?;
+                    let (x, y) = p.split_once(',')?;
+                    Some((Pos2::new(x.trim().parse().ok()?, y.trim().parse().ok()?), s.trim().parse().ok()?))
+                })
+                .collect();
+            Some(Mutex::new((Instant::now(), v, 0, 0)))
+        }) else {
+            return;
+        };
+        let Ok(mut g) = m.lock() else { return };
+        let (t0, lista, i, paso) = &mut *g;
+        let Some(&(pos, s)) = lista.get(*i) else { return };
+        // la app se queda quieta sin eventos: un hilo la despierta mientras falten clics
+        static DESPERTAR: std::sync::Once = std::sync::Once::new();
+        DESPERTAR.call_once(|| {
+            let c = _ctx.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(40));
+                c.request_repaint();
+            });
+        });
+        if t0.elapsed().as_secs_f64() < s {
+            return;
+        }
+        // un paso por cuadro: llegar, apretar y soltar
+        let ev = match *paso {
+            0 => egui::Event::PointerMoved(pos),
+            1 => egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            _ => egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        };
+        raw.events.push(ev);
+        *paso += 1;
+        if *paso > 2 {
+            *paso = 0;
+            *i += 1;
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.maximized && !self.plat.mobile {
@@ -3801,11 +3863,24 @@ impl eframe::App for StudioApp {
                 });
             });
             ui.add_space(6.0);
+            // arriba: Notas o Letra
+            ui.horizontal(|ui| {
+                for (i, n) in ["Notas", "Letra"].into_iter().enumerate() {
+                    if ui.add(egui::Button::selectable(self.letras_tab == i as u8, n).min_size(Vec2::new(64.0, 26.0))).clicked() {
+                        self.letras_tab = i as u8;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            if self.letras_tab == 1 {
+                self.letra_view(ui);
+                return;
+            }
             let antes = self.p.letras.len();
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let r = ui.add_sized([ui.available_width(), (ui.available_height()).max(200.0)], egui::TextEdit::multiline(&mut self.p.letras).hint_text("Escribe aquí la letra, ideas o notas…").font(FontId::proportional(14.5)).frame(Frame::NONE));
+                let r = ui.add_sized([ui.available_width(), (ui.available_height()).max(200.0)], egui::TextEdit::multiline(&mut self.p.letras).hint_text("Escribe aquí tus ideas o notas…").font(FontId::proportional(14.5)).frame(Frame::NONE));
                 if r.gained_focus() {
-                    // punto de deshacer antes de escribir: así deshacer otro cambio no borra la letra nueva
+                    // punto de deshacer antes de escribir: así deshacer otro cambio no borra lo nuevo
                     self.snap();
                 }
                 if r.changed() || self.p.letras.len() != antes {

@@ -562,6 +562,14 @@ fn default_loop_b() -> u32 {
     4
 }
 
+/// Una palabra de la letra sincronizada: de `a` a `b` segundos desde el inicio de la canción.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Palabra {
+    pub a: f32,
+    pub b: f32,
+    pub t: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub version: u32,
@@ -612,9 +620,15 @@ pub struct Project {
     /// plugins CLAP en el master (antes del limitador)
     #[serde(default)]
     pub master_inserts: Vec<PluginSlot>,
-    /// letras y notas de la canción
+    /// notas de la canción (pestaña «Notas» del panel; antes también la letra)
     #[serde(default)]
     pub letras: String,
+    /// letra de la canción (pestaña «Letra»)
+    #[serde(default)]
+    pub letra: String,
+    /// letra sincronizada (karaoke): cada línea con sus palabras y el segundo de la canción en que suenan
+    #[serde(default)]
+    pub karaoke: Vec<Vec<Palabra>>,
     /// efectos NN del master
     #[serde(default)]
     pub master_efectos: Vec<crate::efectos::EfectoP>,
@@ -808,6 +822,8 @@ impl Project {
             loop_b: 4,
             master_inserts: vec![],
             letras: String::new(),
+            letra: String::new(),
+            karaoke: vec![],
             master_efectos: vec![],
             grupos: vec![],
             compas: (4, 4),
@@ -862,6 +878,8 @@ impl Project {
             loop_b: 4,
             master_inserts: vec![],
             letras: String::new(),
+            letra: String::new(),
+            karaoke: vec![],
             master_efectos: vec![],
             grupos: vec![],
             compas: (4, 4),

@@ -6,6 +6,21 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.7
+
+### Separador
+- Nueva opción «Sacar la letra de tu canción»: al separar, la letra queda escrita en el panel de notas, en español, inglés u otro idioma.
+- Junto a la opción eliges el idioma en que se canta, o «Adivinar»: escucha varias partes de la canción, así una voz con efectos al comienzo ya no hace que la letra salga en otro idioma.
+- Cada palabra cae en el momento exacto en que se canta: después de escribir la letra, un segundo paso la acomoda letra por letra sobre la voz (español, inglés, portugués, francés, italiano y alemán).
+- Ya no se saltan los coros y se quitan frases que no están en la canción («¡Gracias!», «Suscríbete…»); los números salen escritos con letras.
+- «Volver a sacar solo la letra»: si la canción ya está separada, saca la letra de nuevo desde la pista «Voz», sin separar otra vez.
+
+### Panel de notas
+- Arriba eliges «Notas» para tus ideas o «Letra» para la letra de la canción; las dos se guardan en el proyecto.
+- En «Letra», el interruptor «Karaoke» hace que la letra siga la canción: la línea que se canta se ilumina como en Spotify y el panel la va siguiendo solo. Apagado, la letra queda quieta para escribirla o corregirla, y lo que corrijas sigue sincronizado.
+- Toca una línea del karaoke para saltar a esa parte de la canción.
+- La primera vez se descarga lo necesario para sacar la letra, con su animación de descarga.
+
 ## 1.2.6
 
 ### Separador con IA

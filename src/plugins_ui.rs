@@ -215,6 +215,24 @@ impl StudioApp {
                 self.send();
                 return;
             }
+            // NN_KARAOKE=<salida del script de la letra>: abre la pestaña Letra con el karaoke encendido
+            // (NN_KARAOKE_T=<segundo> finge que la canción suena ahí)
+            "karaoke" => {
+                if let Some(t) = std::env::var("NN_KARAOKE").ok().and_then(|r| std::fs::read_to_string(r).ok()) {
+                    self.p.karaoke = t
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("LINEA "))
+                        .filter_map(|j| serde_json::from_str::<Vec<(f32, f32, String)>>(j).ok())
+                        .map(|v| v.into_iter().map(|(a, b, t)| Palabra { a, b, t }).collect())
+                        .collect();
+                    self.p.letra = self.p.karaoke.iter().map(|l| l.iter().map(|p| p.t.as_str()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("
+");
+                }
+                self.letras_panel = true;
+                self.letras_tab = 1;
+                self.letras_karaoke = std::env::var("NN_KARAOKE_APAGADO").is_err();
+                return;
+            }
             "acerca" => {
                 self.open_win(Win::AcercaDe);
                 return;

@@ -1,5 +1,5 @@
 ﻿# Arma el motor de separación con IA que va dentro de la app de PC (carpeta motor\ junto al .exe):
-#   motor\python\  Python portátil 3.13 con audio-separator, torch (CPU) y Basic Pitch
+#   motor\python\  Python portátil 3.13 con audio-separator, torch (CPU), Basic Pitch, faster-whisper y transformers (letras y su alineador)
 #   motor\modelos\ los modelos de Alta y Máxima (Mel-Band RoFormer, Demucs, Demucs afinado y de 6 pistas)
 # Así otra PC no necesita instalar Python ni bajar nada.
 # Uso: powershell -ExecutionPolicy Bypass -File tools\motor\armar_motor.ps1
@@ -26,7 +26,7 @@ Set-Content -Encoding ascii $pth.FullName "python313.zip`r`n.`r`nLib\site-packag
 # 2) Paquetes (con el pip del Python del sistema, misma versión)
 $sp = "$py\Lib\site-packages"
 New-Item -ItemType Directory -Force $sp | Out-Null
-& $sistema -m pip install --disable-pip-version-check --no-warn-script-location --upgrade --target $sp "audio-separator[cpu]" audioread onnxruntime pretty_midi mir_eval resampy librosa scikit-learn soundfile
+& $sistema -m pip install --disable-pip-version-check --no-warn-script-location --upgrade --target $sp "audio-separator[cpu]" audioread onnxruntime pretty_midi mir_eval resampy librosa scikit-learn soundfile faster-whisper transformers
 if ($LASTEXITCODE -ne 0) { throw "pip falló" }
 & $sistema -m pip install --disable-pip-version-check --no-warn-script-location --upgrade --no-deps --target $sp basic-pitch
 if ($LASTEXITCODE -ne 0) { throw "pip (basic-pitch) falló" }
@@ -37,6 +37,6 @@ $archivos = "vocals_mel_band_roformer.ckpt", "vocals_mel_band_roformer.yaml", "h
 foreach ($a in $archivos) { Copy-Item "$origenModelos\$a" "$motor\modelos\" -Force }
 
 # 4) Prueba: que cargue sin el Python del sistema
-& "$py\python.exe" -s -c "import audio_separator.separator, basic_pitch, onnxruntime, torch; print('motor listo, torch', torch.__version__)"
+& "$py\python.exe" -s -c "import audio_separator.separator, basic_pitch, onnxruntime, torch, faster_whisper, transformers; print('motor listo, torch', torch.__version__)"
 if ($LASTEXITCODE -ne 0) { throw "el motor no carga" }
 "{0:N0} MB" -f ((Get-ChildItem $motor -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)

@@ -15,6 +15,7 @@
 use super::*;
 use crate::analisis::{self, Separar};
 use crate::media::{self, Buf};
+use crate::project::Palabra;
 use crate::recrear::{self, Recreacion};
 use std::io::{BufRead, Read};
 use std::sync::atomic::AtomicU8;
@@ -160,6 +161,142 @@ for par in sys.argv[2:]:
 print("LISTO", flush=True)
 "#;
 
+/// Script de Python que escribe la letra de la voz separada con Whisper (faster-whisper) y después ubica
+/// cada palabra en el audio con un alineador wav2vec2 del idioma (como WhisperX), para el karaoke. Los
+/// modelos se bajan la primera vez.
+const SCRIPT_LETRA: &str = include_str!("letra.py");
+
+/// Idiomas que se pueden elegir para la letra (código de Whisper, nombre). Los que no son «Adivinar»
+/// evitan que una voz con efectos al comienzo haga creer que la canción es de otro idioma. Español,
+/// inglés, portugués, francés, italiano y alemán además tienen alineador (tiempos exactos).
+pub(super) const IDIOMAS_LETRA: [(&str, &str); 7] = [
+    ("auto", "Adivinar"),
+    ("es", "Español"),
+    ("en", "Inglés"),
+    ("pt", "Portugués"),
+    ("fr", "Francés"),
+    ("it", "Italiano"),
+    ("de", "Alemán"),
+];
+
+/// Modelo de Whisper para la letra: «large-v3-turbo» entiende el canto y el rap mucho mejor que «small»
+/// (probado con rap en español); en una PC sin tarjeta de video tarda casi el doble de lo que dura la
+/// canción. Pesa 1,6 GB y se baja la primera vez.
+#[cfg(not(target_os = "android"))]
+const MODELO_LETRA: &str = "large-v3-turbo";
+
+/// Escribe la letra de la voz con Whisper. Devuelve el idioma y las líneas con sus palabras (segundos
+/// desde el inicio de la canción). La descarga del modelo (la primera vez) se ve en `t.descarga`.
+#[cfg(not(target_os = "android"))]
+fn leer_letra(datos: &Path, voz: &Buf, idioma_pedido: &str, t: &Trabajo) -> Result<(String, Vec<Vec<Palabra>>), String> {
+    let carpeta = datos.join("separador");
+    let _ = std::fs::create_dir_all(&carpeta);
+    let script = carpeta.join("letra.py");
+    std::fs::write(&script, SCRIPT_LETRA).map_err(|e| e.to_string())?;
+    let entrada = carpeta.join("letra_voz.wav");
+    media::write_wav(&entrada, &Buf { ch: 1, sr: voz.sr, data: voz.mono() }).map_err(|e| e.to_string())?;
+    let mut hijo = python()
+        .arg("-u")
+        .arg(&script)
+        .arg(std::process::id().to_string())
+        .arg(&entrada)
+        .arg(carpeta_modelos(datos))
+        .arg(MODELO_LETRA)
+        .arg(idioma_pedido)
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("no se pudo abrir Python: {e}"))?;
+    let out = hijo.stdout.take().ok_or("sin stdout")?;
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(l);
+        }
+    });
+    let mut idioma = String::new();
+    let mut lineas: Vec<Vec<Palabra>> = vec![];
+    let mut error = None;
+    let mut leer = |l: String| {
+        if l == "ETAPA" {
+            t.progreso.store(0, Ordering::Relaxed);
+            if let Ok(mut e) = t.etapa.lock() {
+                *e = "Sacando la letra de tu canción…".into();
+            }
+        } else if l == "ETAPA2" {
+            if let Ok(mut e) = t.etapa.lock() {
+                *e = "Afinando el momento exacto de cada palabra…".into();
+            }
+        } else if let Some(r) = l.strip_prefix("MODELO ") {
+            if let Ok(mut d) = t.descarga.lock() {
+                *d = Some((r.to_string(), 0, 0, Instant::now()));
+            }
+        } else if let Some(r) = l.strip_prefix("BAJANDO ") {
+            let mut it = r.split(' ');
+            let a: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let b: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            if let Ok(mut d) = t.descarga.lock() {
+                if let Some(x) = d.as_mut() {
+                    x.1 = a;
+                    x.2 = b;
+                }
+            }
+        } else if l == "BAJADO" {
+            if let Ok(mut d) = t.descarga.lock() {
+                *d = None;
+            }
+        } else if let Some(r) = l.strip_prefix("IDIOMA ") {
+            idioma = r.trim().to_string();
+        } else if let Some(r) = l.strip_prefix("AVANCE ") {
+            if let Ok(p) = r.trim().parse::<u32>() {
+                t.progreso.store(p.min(999), Ordering::Relaxed);
+            }
+        } else if let Some(r) = l.strip_prefix("LINEA ") {
+            if let Ok(v) = serde_json::from_str::<Vec<(f32, f32, String)>>(r) {
+                let linea: Vec<Palabra> = v.into_iter().map(|(a, b, t)| Palabra { a, b: b.max(a), t }).collect();
+                if !linea.is_empty() {
+                    lineas.push(linea);
+                }
+            }
+        } else if let Some(r) = l.strip_prefix("ERROR ") {
+            error = Some(r.to_string());
+        }
+    };
+    loop {
+        while let Ok(l) = rx.try_recv() {
+            leer(l);
+        }
+        if t.cancelar.load(Ordering::Relaxed) {
+            let _ = hijo.kill();
+            let _ = hijo.wait();
+            return Err("cancelado".into());
+        }
+        match hijo.try_wait() {
+            Ok(Some(estado)) => {
+                std::thread::sleep(Duration::from_millis(100));
+                while let Ok(l) = rx.try_recv() {
+                    leer(l);
+                }
+                if let Ok(mut d) = t.descarga.lock() {
+                    *d = None;
+                }
+                if !estado.success() {
+                    return Err(error.unwrap_or_else(|| "se cerró sin terminar".into()));
+                }
+                return Ok((idioma, lineas));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Texto de la letra (una línea por frase) para el panel «Letras y notas».
+fn texto_letra(lineas: &[Vec<Palabra>]) -> String {
+    lineas.iter().map(|l| l.iter().map(|p| p.t.as_str()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
+}
+
 /// Lee las notas de las pistas con Basic Pitch. Devuelve las notas por tipo de pista.
 #[cfg(not(target_os = "android"))]
 fn leer_notas_ia(datos: &Path, pistas: &[(&str, &Buf)], t: &Trabajo) -> Vec<(String, recrear::NotasIa)> {
@@ -293,6 +430,10 @@ pub(super) struct Separado {
     /// ¿las notas las leyó la IA?
     pub notas_ia: bool,
     pub motor: String,
+    /// letra sacada de la voz con Whisper: idioma y líneas con sus palabras (segundos de la canción original)
+    pub letra: Option<(String, Vec<Vec<Palabra>>)>,
+    /// por qué no se pudo sacar la letra (si se pidió)
+    pub letra_error: Option<String>,
 }
 
 /// Pistas que dejó la última separación (para escuchar las separadas o la recreación).
@@ -321,6 +462,12 @@ pub(super) struct Separador {
     pub notas: Arc<AtomicU8>,
     /// leer las notas con IA al recrear
     pub usar_notas: bool,
+    /// escritor de letras con IA (Whisper): 0 = revisando, 1 = instalado, 2 = falta
+    pub letra: Arc<AtomicU8>,
+    /// sacar la letra de la voz (con los tiempos de cada palabra, para el karaoke)
+    pub sacar_letra: bool,
+    /// idioma de la letra (índice de IDIOMAS_LETRA; 0 = lo adivina)
+    pub idioma_letra: u8,
     pub revisado: bool,
     pub trabajo: Option<Trabajo>,
     /// instalación en marcha: última línea y si terminó (Some(true) = bien)
@@ -341,6 +488,9 @@ impl Default for Separador {
             ia: Arc::new(AtomicU8::new(0)),
             notas: Arc::new(AtomicU8::new(0)),
             usar_notas: true,
+            letra: Arc::new(AtomicU8::new(0)),
+            sacar_letra: true,
+            idioma_letra: 0,
             revisado: false,
             trabajo: None,
             instalando: None,
@@ -526,6 +676,22 @@ fn instalar_python(inst: &Instalacion, ctx: &Option<egui::Context>) -> Result<()
     Ok(())
 }
 
+/// Si el Python que usa la app no tiene pip (el del motor viene sin él), se lo pone con get-pip.py.
+#[cfg(not(target_os = "android"))]
+fn asegurar_pip(inst: &Instalacion, ctx: &Option<egui::Context>) -> Result<(), String> {
+    if python().args(["-m", "pip", "--version"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    let get_pip = std::env::temp_dir().join("NoNameStudio-get-pip.py");
+    bajar_archivo(GET_PIP, &get_pip, "pip (instalador de paquetes)", inst, ctx)?;
+    inst.poner("Preparando Python", "preparando pip");
+    let mut c = python();
+    c.arg(&get_pip).args(["--no-warn-script-location", "--disable-pip-version-check"]);
+    let r = correr(c);
+    let _ = std::fs::remove_file(&get_pip);
+    r.map_err(|e| format!("no se pudo instalar pip: {e}"))
+}
+
 /// Corre un `pip install` y va anotando en `inst` qué paquete baja y cuánto lleva (pip con
 /// `--progress-bar raw` escribe «Downloading paquete (12.6 MB)» y luego «Progress hecho of total»).
 #[cfg(not(target_os = "android"))]
@@ -593,6 +759,17 @@ fn rms_db(b: &Buf) -> f32 {
 
 use recrear::sumar;
 
+/// Carpeta de los modelos de IA. Pesan más de 1 GB: van en la carpeta local (no en la que se
+/// sincroniza con el perfil).
+#[cfg(not(target_os = "android"))]
+fn carpeta_modelos(datos: &Path) -> PathBuf {
+    std::env::var("NN_MODELOS")
+        .map(PathBuf::from)
+        .or_else(|_| motor_dir().map(|m| m.join("modelos")).ok_or(()))
+        .or_else(|_| std::env::var("LOCALAPPDATA").map(|l| PathBuf::from(l).join("NoName Studio").join("modelos")))
+        .unwrap_or_else(|_| datos.join("modelos"))
+}
+
 /// Corre la separación con IA. Devuelve (tipo, ruta) de cada pista.
 #[cfg(not(target_os = "android"))]
 fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Trabajo) -> Result<Vec<(String, PathBuf)>, String> {
@@ -602,12 +779,7 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
     std::fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
     let salida = carpeta.join("salida");
     let _ = std::fs::remove_dir_all(&salida);
-    // los modelos pesan más de 1 GB: van en la carpeta local (no en la que se sincroniza con el perfil)
-    let modelos = std::env::var("NN_MODELOS")
-        .map(PathBuf::from)
-        .or_else(|_| motor_dir().map(|m| m.join("modelos")).ok_or(()))
-        .or_else(|_| std::env::var("LOCALAPPDATA").map(|l| PathBuf::from(l).join("NoName Studio").join("modelos")))
-        .unwrap_or_else(|_| datos.join("modelos"));
+    let modelos = carpeta_modelos(datos);
     let mut hijo = python()
         .arg("-u")
         .arg(&script)
@@ -776,6 +948,8 @@ impl StudioApp {
             ia.store(0, Ordering::Relaxed);
             let notas = self.separador.notas.clone();
             notas.store(0, Ordering::Relaxed);
+            let letra = self.separador.letra.clone();
+            letra.store(0, Ordering::Relaxed);
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
                 // que otra copia de la app (una versión nueva abierta desde otra carpeta) encuentre este motor
@@ -783,6 +957,7 @@ impl StudioApp {
                 // solo cuenta el Python de la app (motor o el que bajó): el de la PC puede ser de otra versión
                 if motor_dir().is_none() && !python_propio_dir().is_some_and(|d| d.join("python.exe").is_file()) {
                     notas.store(2, Ordering::Relaxed);
+                    letra.store(2, Ordering::Relaxed);
                     ia.store(3, Ordering::Relaxed);
                     if let Some(c) = ctx {
                         c.request_repaint();
@@ -791,6 +966,8 @@ impl StudioApp {
                 }
                 let r = python().args(["-c", "import importlib.util as u,sys;sys.exit(0 if u.find_spec('basic_pitch') and u.find_spec('onnxruntime') else 1)"]).status();
                 notas.store(if r.is_ok_and(|s| s.success()) { 1 } else { 2 }, Ordering::Relaxed);
+                let r = python().args(["-c", "import importlib.util as u,sys;sys.exit(0 if u.find_spec('faster_whisper') and u.find_spec('transformers') else 1)"]).status();
+                letra.store(if r.is_ok_and(|s| s.success()) { 1 } else { 2 }, Ordering::Relaxed);
                 let r = python().args(["-c", "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('audio_separator') else 1)"]).status();
                 ia.store(
                     match r {
@@ -811,16 +988,18 @@ impl StudioApp {
         {
             self.separador.ia.store(3, Ordering::Relaxed);
             self.separador.notas.store(2, Ordering::Relaxed);
+            self.separador.letra.store(2, Ordering::Relaxed);
         }
     }
 
-    /// Instala audio-separator con pip (lo pide el usuario con el botón). Si no hay Python, primero baja
-    /// el Python portátil de python.org. Todo va anotando su avance para la animación.
+    /// Instala con pip lo que pide el usuario con el botón: `que` 0 = todo (motor de IA, lector de notas
+    /// y escritor de letras), 1 = solo el lector de notas, 2 = solo el escritor de letras. Si no hay
+    /// Python, primero baja el Python portátil de python.org. Todo va anotando su avance para la animación.
     #[cfg(not(target_os = "android"))]
-    fn separador_instalar(&mut self, solo_notas: bool) {
+    fn separador_instalar(&mut self, que: u8) {
         let inst = Arc::new(Instalacion::default());
         let falta_python = self.separador.ia.load(Ordering::Relaxed) == 3;
-        let pasos = falta_python as u32 + if solo_notas { 1 } else { 2 };
+        let pasos = falta_python as u32 + if que == 0 { 3 } else { 1 };
         inst.pasos.store(pasos, Ordering::Relaxed);
         inst.paso_nuevo(1, "Empezando", 0);
         self.separador.instalando = Some(inst.clone());
@@ -846,8 +1025,14 @@ impl StudioApp {
                     return terminar(false, Some(e));
                 }
             }
+            // el Python del motor de la app viene sin pip: se le pone antes de instalar
+            if !falta_python {
+                if let Err(e) = asegurar_pip(&inst, &ctx) {
+                    return terminar(false, Some(e));
+                }
+            }
             let pip = ["-m", "pip", "install", "--prefer-binary", "--disable-pip-version-check", "--no-warn-script-location"];
-            if !solo_notas {
+            if que == 0 {
                 n += 1;
                 inst.paso_nuevo(n, "Descargando el motor de IA", 300_000_000);
                 if let Err(e) = pip_con_avance(&[&pip[..], &["audio-separator[cpu]", "audioread"]].concat(), &inst, &ctx) {
@@ -855,10 +1040,20 @@ impl StudioApp {
                 }
             }
             // Basic Pitch pide versiones viejas de numpy y tensorflow: se instala sin ellas y corre con onnxruntime
-            n += 1;
-            inst.paso_nuevo(n, "Descargando el lector de notas", 60_000_000);
-            for args in [[&pip[..], &["onnxruntime", "pretty_midi", "mir_eval", "resampy", "librosa", "scikit-learn"]].concat(), [&pip[..], &["--no-deps", "basic-pitch"]].concat()] {
-                if let Err(e) = pip_con_avance(&args, &inst, &ctx) {
+            if que != 2 {
+                n += 1;
+                inst.paso_nuevo(n, "Descargando el lector de notas", 60_000_000);
+                for args in [[&pip[..], &["onnxruntime", "pretty_midi", "mir_eval", "resampy", "librosa", "scikit-learn"]].concat(), [&pip[..], &["--no-deps", "basic-pitch"]].concat()] {
+                    if let Err(e) = pip_con_avance(&args, &inst, &ctx) {
+                        return terminar(false, Some(e));
+                    }
+                }
+            }
+            // Whisper (faster-whisper con CTranslate2): escribe la letra de la voz
+            if que != 1 {
+                n += 1;
+                inst.paso_nuevo(n, "Descargando lo que saca la letra", 90_000_000);
+                if let Err(e) = pip_con_avance(&[&pip[..], &["faster-whisper", "transformers"]].concat(), &inst, &ctx) {
                     return terminar(false, Some(e));
                 }
             }
@@ -884,15 +1079,79 @@ impl StudioApp {
         self.separador.resumen = None;
         let (calidad, pistas, recrear) = (self.separador.calidad, self.separador.pistas, self.separador.recrear);
         let notas_ia = recrear && self.separador.instrumentos && self.separador.usar_notas && self.separador.notas.load(Ordering::Relaxed) == 1;
+        let letra = (self.separador.sacar_letra && self.separador.letra.load(Ordering::Relaxed) == 1).then(|| IDIOMAS_LETRA[self.separador.idioma_letra as usize % IDIOMAS_LETRA.len()].0);
         let tx = self.file_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let r = separar_todo(&datos, &ruta, calidad, pistas, recrear, notas_ia, &hilo);
+            let r = separar_todo(&datos, &ruta, calidad, pistas, recrear, notas_ia, letra, &hilo);
             let _ = tx.send(FileMsg::Separado(r));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
+    }
+
+    /// Clip de la voz separada que ya está en la Playlist (id del clip y nombre del canal).
+    pub(super) fn clip_de_voz(&self) -> Option<(u32, String)> {
+        let voz = nombre_pista("vocals");
+        self.p.audio_clips.iter().find_map(|c| {
+            let canal = self.p.channels.iter().find(|ch| ch.id == c.ch)?;
+            (canal.name == voz || c.file().contains(" - Voz")).then(|| (c.id, canal.name.clone()))
+        })
+    }
+
+    /// Vuelve a sacar solo la letra, de la voz que ya está en la Playlist (sin separar otra vez).
+    pub(super) fn separador_solo_letra(&mut self, clip: u32) {
+        #[cfg(target_os = "android")]
+        let _ = clip;
+        #[cfg(not(target_os = "android"))]
+        {
+            let datos = self.plat.data_dir.clone();
+            let Some(c) = self.p.audio_clip(clip) else { return };
+            let Some(ruta) = media::resolve(&datos, c.file()) else {
+                self.msg = "No se encontró el audio de la voz.".into();
+                return;
+            };
+            // del segundo del archivo de la voz al segundo de la canción en la Playlist
+            let corrido = c.off - c.start as f32 * self.p.step_secs() as f32;
+            let idioma = IDIOMAS_LETRA[self.separador.idioma_letra as usize % IDIOMAS_LETRA.len()].0;
+            let t = Trabajo { progreso: Arc::new(AtomicU32::new(0)), etapa: Arc::new(Mutex::new("Leyendo la voz…".into())), cancelar: Arc::new(AtomicBool::new(false)), inicio: Instant::now(), descarga: Arc::new(Mutex::new(None)) };
+            let hilo = Trabajo { progreso: t.progreso.clone(), etapa: t.etapa.clone(), cancelar: t.cancelar.clone(), inicio: t.inicio, descarga: t.descarga.clone() };
+            self.separador.trabajo = Some(t);
+            self.separador.resumen = None;
+            let tx = self.file_tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let r = media::decode(&ruta).and_then(|b| leer_letra(&datos, &b, idioma, &hilo));
+                let _ = tx.send(FileMsg::LetraSola(r, corrido));
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+    }
+
+    /// Llegó la letra sacada otra vez: reemplaza la de antes (se puede deshacer).
+    pub(super) fn letra_sola_lista(&mut self, r: Result<(String, Vec<Vec<Palabra>>), String>, corrido: f32) {
+        self.separador.trabajo = None;
+        match r {
+            Ok((_, l)) if l.is_empty() => self.msg = "No se entendió ninguna palabra en la voz.".into(),
+            Ok((idioma, lineas)) => {
+                self.snap();
+                let lineas: Vec<Vec<Palabra>> = lineas.iter().map(|l| l.iter().map(|p| Palabra { a: p.a - corrido, b: p.b - corrido, t: p.t.clone() }).collect()).collect();
+                self.p.letra = texto_letra(&lineas);
+                self.p.karaoke = lineas;
+                self.cambios = true;
+                self.letras_panel = true;
+                self.letras_tab = 1;
+                self.letras_karaoke = true;
+                let nombre = IDIOMAS_LETRA.iter().find(|i| i.0 == idioma).map(|i| i.1.to_lowercase()).unwrap_or(idioma);
+                self.msg = format!("Letra lista ({nombre}): está en el panel Letras.");
+                self.separador.resumen = None;
+            }
+            Err(e) if e == "cancelado" => self.msg = "Cancelado.".into(),
+            Err(e) => self.msg = format!("No se pudo sacar la letra: {e}"),
+        }
     }
 
     /// Llegó el resultado: pistas a la Playlist, tempo y tono, y la recreación.
@@ -974,9 +1233,23 @@ impl StudioApp {
                 }
             }
         }
+        // la letra: al panel «Letras y notas» y al karaoke, con los tiempos corridos igual que las pistas
+        let mut letra_txt = String::new();
+        if let Some((_, lineas)) = &s.letra {
+            let corrido = if alinear { off } else { 0.0 };
+            let lineas: Vec<Vec<Palabra>> = lineas.iter().map(|l| l.iter().map(|p| Palabra { a: p.a - corrido, b: p.b - corrido, t: p.t.clone() }).collect()).collect();
+            self.p.letra = texto_letra(&lineas);
+            self.p.karaoke = lineas;
+            self.letras_panel = true;
+            self.letras_tab = 1;
+            self.letras_karaoke = true;
+            letra_txt = " · la letra está en el panel Letras".to_string();
+        } else if let Some(e) = &s.letra_error {
+            letra_txt = format!(" · no se pudo sacar la letra: {e}");
+        }
         let acordes = s.recreacion.as_ref().map(|r| r.nombres_acordes.iter().take(8).cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         resumen.texto = format!(
-            "«{}» separada con {}: {} pistas{}{}{}{}{}",
+            "«{}» separada con {}: {} pistas{}{}{}{}{}{}",
             s.cancion,
             s.motor,
             resumen.pistas.len(),
@@ -984,7 +1257,8 @@ impl StudioApp {
             if s.vacias.is_empty() { String::new() } else { format!(" · sin sonido (no se pusieron): {}", s.vacias.join(", ")) },
             if acordes.is_empty() { String::new() } else { format!(" · acordes: {acordes}…") },
             if sonidos.is_empty() { String::new() } else { format!(" · sonidos sacados de la canción: {}", sonidos.iter().map(|x| match x.0.as_str() { "bombo" => "bombo", "caja" => "caja", "hihat" => "hi-hat", _ => "bajo" }).collect::<Vec<_>>().join(", ")) },
-            if instrumentos.is_empty() { String::new() } else { format!(" · instrumentos: {instrumentos}{}", if s.notas_ia { " (notas leídas con IA)" } else { "" }) }
+            if instrumentos.is_empty() { String::new() } else { format!(" · instrumentos: {instrumentos}{}", if s.notas_ia { " (notas leídas con IA)" } else { "" }) },
+            letra_txt
         );
         self.msg = resumen.texto.clone();
         self.separador.resumen = Some(resumen);
@@ -1214,9 +1488,9 @@ impl StudioApp {
                 let txt = if ia == 3 { "La separación con IA necesita el motor de IA: la app lo baja sola de Internet (solo una vez)." } else { "Falta bajar el motor de IA (solo una vez)." };
                 if self.separador.instalando.is_none() {
                     ui.label(RichText::new(txt).small().color(ACCENT2));
-                    let boton = if ia == 3 { "Descargar el motor de IA (unos 320 MB)" } else { "Descargar el motor de IA (unos 300 MB)" };
+                    let boton = if ia == 3 { "Descargar el motor de IA (unos 390 MB)" } else { "Descargar el motor de IA (unos 370 MB)" };
                     if ui.add(egui::Button::new(boton).min_size(Vec2::new(0.0, alto))).on_hover_text(if ia == 3 { PYTHON_PORTATIL } else { "" }).clicked() {
-                        self.separador_instalar(false);
+                        self.separador_instalar(0);
                     }
                 }
             }
@@ -1260,11 +1534,50 @@ impl StudioApp {
                 _ => {
                     ui.label(RichText::new("Para leer las notas reales de cada pista hace falta Basic Pitch (lector de notas con IA).").small().color(DIM));
                     if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Descargar el lector de notas (unos 60 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
-                        self.separador_instalar(true);
+                        self.separador_instalar(1);
                     }
                 }
             });
         });
+        // ---- letra
+        #[cfg(not(target_os = "android"))]
+        match self.separador.letra.load(Ordering::Relaxed) {
+            1 => {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.separador.sacar_letra, "Sacar la letra de tu canción").on_hover_text("La letra queda en el panel Letras; con «Karaoke» se va iluminando mientras suena.");
+                    ui.add_enabled_ui(self.separador.sacar_letra, |ui| {
+                        let i = self.separador.idioma_letra as usize % IDIOMAS_LETRA.len();
+                        egui::ComboBox::from_id_salt("sep_idioma")
+                            .width(100.0)
+                            .selected_text(IDIOMAS_LETRA[i].1)
+                            .show_ui(ui, |ui| {
+                                for (k, (_, n)) in IDIOMAS_LETRA.iter().enumerate() {
+                                    ui.selectable_value(&mut self.separador.idioma_letra, k as u8, *n);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Idioma en que se canta. «Adivinar» escucha varias partes de la canción; si sale en otro idioma, elígelo aquí.");
+                    });
+                });
+                // volver a sacar solo la letra de una canción ya separada (sin separar de nuevo)
+                if let Some((id, nombre)) = self.clip_de_voz() {
+                    if ui
+                        .add(egui::Button::new(format!("Volver a sacar solo la letra (de «{nombre}»)")).min_size(Vec2::new(0.0, alto)))
+                        .on_hover_text("Usa la voz que ya está en la Playlist: no separa la canción otra vez")
+                        .clicked()
+                    {
+                        self.separador_solo_letra(id);
+                    }
+                }
+            }
+            0 => {}
+            _ => {
+                ui.label(RichText::new("Para sacar la letra de tu canción falta una descarga (solo una vez).").small().color(DIM));
+                if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Descargar (unos 90 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
+                    self.separador_instalar(2);
+                }
+            }
+        }
         ui.add_space(8.0);
         let hay = self.separador.archivo.is_some() || self.separador.clip.is_some();
         if ui.add_enabled(hay, egui::Button::new(RichText::new("Separar").strong()).min_size(Vec2::new(ui.available_width(), alto + 6.0))).clicked() {
@@ -1297,7 +1610,8 @@ impl StudioApp {
 
 /// Todo el trabajo pesado (en otro hilo).
 #[allow(unused_variables)]
-fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: bool, notas_ia: bool, t: &Trabajo) -> Result<Separado, String> {
+#[allow(clippy::too_many_arguments)]
+fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: bool, notas_ia: bool, letra: Option<&'static str>, t: &Trabajo) -> Result<Separado, String> {
     let set = |txt: &str| {
         if let Ok(mut e) = t.etapa.lock() {
             *e = txt.to_string();
@@ -1368,6 +1682,21 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
             return Err("cancelado".into());
         }
     }
+    // la letra, de la voz separada (con el tiempo de cada palabra)
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
+    let (mut letra_out, mut letra_error) = (None, None);
+    #[cfg(not(target_os = "android"))]
+    if let Some(idioma) = letra {
+        match crudas.iter().find(|c| c.0 == "vocals") {
+            Some(v) => match leer_letra(datos, &v.1, idioma, t) {
+                Ok((_, l)) if l.is_empty() => letra_error = Some("no se entendió ninguna palabra".to_string()),
+                Ok(r) => letra_out = Some(r),
+                Err(e) if e == "cancelado" => return Err(e),
+                Err(e) => letra_error = Some(e),
+            },
+            None => letra_error = Some("la canción no tiene voz".to_string()),
+        }
+    }
     let recreacion = if recrear {
         set("Escuchando el tempo y las notas, y eligiendo los instrumentos que más se parecen…");
         let bateria = crudas.iter().find(|c| c.0 == "drums").map(|c| &c.1);
@@ -1402,7 +1731,7 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
             }
         }
     }
-    Ok(Separado { cancion, pistas: pistas_out, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string() })
+    Ok(Separado { cancion, pistas: pistas_out, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string(), letra: letra_out, letra_error })
 }
 
 // ============================ animaciones ============================

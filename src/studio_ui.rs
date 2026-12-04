@@ -270,6 +270,8 @@ pub(super) enum FileMsg {
     Paleta(Vec<super::paleta_ui::ItemPaleta>),
     /// canción separada (y recreada)
     Separado(Result<super::separador_ui::Separado, String>),
+    /// letra sacada otra vez de la voz ya separada: (idioma, líneas) y segundos a restar
+    LetraSola(Result<(String, Vec<Vec<crate::project::Palabra>>), String>, f32),
 }
 
 pub(super) type MasterRes = Result<(f32, f32, [Band; 6], CompP), String>;
@@ -492,6 +494,7 @@ impl StudioApp {
                 FileMsg::AutoMix(m) => self.automix_listo(m),
                 FileMsg::Paleta(v) => self.paleta_lista(v),
                 FileMsg::Separado(r) => self.separado_listo(r),
+                FileMsg::LetraSola(r, corrido) => self.letra_sola_lista(r, corrido),
                 FileMsg::Armonia(id, que, r) => match r {
                     Ok((name, b)) => {
                         let b = Arc::new(b);
