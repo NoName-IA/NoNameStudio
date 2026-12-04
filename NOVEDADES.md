@@ -6,6 +6,13 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.8
+
+### Actualizaciones
+- Al actualizar, tu trabajo se guarda y se vuelve a abrir solo en la versión nueva, tal como lo tenías. Si era un proyecto nuevo sin nombre, vuelve sin nombre y con sus cambios, para que lo guardes donde quieras.
+- Si lo publicado todavía es la misma versión, la app ya no lo instala ni lo vuelve a bajar una y otra vez: avisa qué pasó.
+- Una descarga que se queda colgada ya no deja la animación de «descargando» para siempre.
+
 ## 1.2.7
 
 ### Separador

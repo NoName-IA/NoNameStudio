@@ -120,6 +120,9 @@ pub(super) struct Settings {
     pub zoom_vinculado: bool,
     /// versión nueva que dejaste para después («Ahora no»): no se vuelve a avisar al abrir
     pub act_omitida: String,
+    /// descarga publicada que resultó no ser más nueva (la dirección incluye el commit): no se vuelve a
+    /// bajar hasta que se publique otra
+    pub act_rota: String,
     /// actualizaciones manuales: no se bajan solas; la campana de arriba avisa cuando hay una nueva
     pub act_manual: bool,
     /// última versión con la que se abrió la app (para mostrar sus novedades una vez)
@@ -186,6 +189,7 @@ impl Default for Settings {
             midi_map: vec![],
             zoom_vinculado: false,
             act_omitida: String::new(),
+            act_rota: String::new(),
             act_manual: false,
             version_vista: String::new(),
             inst_recientes: vec![],

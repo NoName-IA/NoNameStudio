@@ -47,6 +47,8 @@ pub(super) struct Actualiz {
     auto_lista: Option<String>,
     /// recién actualizada: versión y cuándo empezó el aviso (-1 = todavía no se mostró)
     pub recien: Option<(String, f64)>,
+    /// la descarga resultó no ser más nueva: su dirección (se anota en los ajustes para no repetirla)
+    rota: Arc<Mutex<Option<String>>>,
 }
 
 /// Curva que arranca rápido y frena al llegar.
@@ -146,6 +148,10 @@ impl StudioApp {
 
     /// Cada cuadro: la búsqueda al abrir la app y qué hacer si salió una versión nueva.
     pub(super) fn actualizacion_paso(&mut self) {
+        if let Some(url) = self.actualiz.rota.lock().ok().and_then(|mut r| r.take()) {
+            self.settings.act_rota = url;
+            self.save_settings();
+        }
         if !self.actualiz.auto {
             self.actualiz.auto = true;
             #[cfg(not(target_os = "android"))]
@@ -164,7 +170,8 @@ impl StudioApp {
         }
         match leer(&self.actualiz.estado) {
             // salió una versión nueva (al abrir o mientras la app está abierta)
-            EstadoAct::Hay(n) if self.actualiz.avisada.as_deref() != Some(n.version.as_str()) => {
+            // (si esa misma publicación ya resultó ser la versión de antes, no se vuelve a bajar ni avisar)
+            EstadoAct::Hay(n) if self.actualiz.avisada.as_deref() != Some(n.version.as_str()) && self.settings.act_rota != n.url => {
                 self.actualiz.avisada = Some(n.version.clone());
                 if self.wins.contains(&Win::Actualizar) {
                     // la ventana ya está abierta (la buscaste tú): ahí se ve
@@ -533,6 +540,7 @@ impl StudioApp {
         let estado = self.actualiz.estado.clone();
         let ctx = self.ctx.clone();
         poner(&estado, EstadoAct::Bajando(n.clone(), 0.0), &ctx);
+        let rota = self.actualiz.rota.clone();
         std::thread::spawn(move || {
             let avance = |f: f32| poner(&estado, EstadoAct::Bajando(n.clone(), f), &ctx);
             let r = actualizar::bajar(&n, &avance);
@@ -541,10 +549,74 @@ impl StudioApp {
                 Ok(ruta) => EstadoAct::Lista(n.clone(), ruta.to_string_lossy().to_string()),
                 #[cfg(target_os = "android")]
                 Ok(uri) => EstadoAct::Lista(n.clone(), uri),
-                Err(e) => EstadoAct::Error(e),
+                Err(e) => {
+                    if e.starts_with(actualizar::NO_ES_NUEVA) {
+                        if let Ok(mut r) = rota.lock() {
+                            *r = Some(n.url.clone());
+                        }
+                    }
+                    EstadoAct::Error(e)
+                }
             };
             poner(&estado, e, &ctx);
         });
+    }
+
+    /// Antes de reiniciar para actualizar: guarda lo que estás haciendo y anota que hay que abrirlo en la
+    /// versión nueva (`continuar_tras_actualizar`). Un proyecto con archivo se guarda en su archivo; uno
+    /// nuevo, sin nombre, en una copia aparte que vuelve a abrirse sin nombre (al guardar pregunta dónde,
+    /// como antes). Devuelve false si no se pudo guardar (entonces no se reinicia).
+    pub(super) fn guardar_para_actualizar(&mut self) -> bool {
+        let nota = self.plat.data_dir.join("continuar.txt");
+        let (ruta, sin_nombre) = match self.proj_path.clone() {
+            Some(p) => {
+                if self.cambios && !self.guardar(false) {
+                    return false;
+                }
+                (p, false)
+            }
+            // proyecto nuevo sin tocar: no hay nada que guardar
+            None if !self.cambios => {
+                let _ = std::fs::remove_file(&nota);
+                return true;
+            }
+            None => {
+                self.plugins_store_state();
+                let Ok(json) = crate::project::a_archivo(&self.p) else { return false };
+                let p = self.plat.data_dir.join("continuar.nns");
+                if let Err(e) = std::fs::write(&p, json) {
+                    self.msg = format!("No se pudo guardar tu trabajo: {e}");
+                    return false;
+                }
+                (p, true)
+            }
+        };
+        std::fs::write(&nota, format!("{}\n{}\n", ruta.display(), sin_nombre as u8)).is_ok()
+    }
+
+    /// Al abrir la app: si se reinició para actualizarse, abre el trabajo que tenías abierto.
+    pub fn continuar_tras_actualizar(&mut self) {
+        let nota = self.plat.data_dir.join("continuar.txt");
+        let Ok(t) = std::fs::read_to_string(&nota) else { return };
+        let _ = std::fs::remove_file(&nota);
+        let mut l = t.lines();
+        let Some(ruta) = l.next().map(PathBuf::from) else { return };
+        let sin_nombre = l.next() == Some("1");
+        if !ruta.is_file() {
+            return;
+        }
+        // es el mismo trabajo que guardaría la copia de rescate: no hace falta preguntar por ella
+        self.rescate = false;
+        self.open_path(ruta.clone());
+        if self.proj_path.as_ref() != Some(&ruta) {
+            return;
+        }
+        if sin_nombre {
+            self.proj_path = None;
+            self.cambios = true;
+            let _ = std::fs::remove_file(&ruta);
+        }
+        self.msg = "Sigues donde estabas: tu trabajo se guardó antes de actualizar.".into();
     }
 
     /// Contenido de la ventana.
@@ -604,7 +676,7 @@ impl StudioApp {
                 #[cfg(not(target_os = "android"))]
                 {
                     let texto = if self.cambios { "Guardar y reiniciar" } else { "Reiniciar ahora" };
-                    if ui.add(egui::Button::new(RichText::new(texto).strong()).min_size(Vec2::new(170.0, alto))).clicked() && (!self.cambios || self.guardar(false)) {
+                    if ui.add(egui::Button::new(RichText::new(texto).strong()).min_size(Vec2::new(170.0, alto))).clicked() && self.guardar_para_actualizar() {
                         self.save_settings();
                         if let Err(e) = actualizar::reiniciar() {
                             poner(&self.actualiz.estado, EstadoAct::Error(e), &self.ctx);
@@ -640,8 +712,8 @@ impl StudioApp {
                     ui.label(RichText::new("La app se cierra y se vuelve a abrir ya actualizada.").small().color(DIM));
                     ui.add_space(6.0);
                     if ui.add(egui::Button::new(RichText::new(texto).strong()).min_size(Vec2::new(170.0, alto))).clicked() {
-                        // primero se guarda el proyecto (si lo cancelas, no se reinicia)
-                        if !self.cambios || self.guardar(false) {
+                        // primero se guarda tu trabajo y se vuelve a abrir en la versión nueva
+                        if self.guardar_para_actualizar() {
                             self.save_settings();
                             if let Err(e) = actualizar::instalar_y_reiniciar(Path::new(&destino)) {
                                 poner(&self.actualiz.estado, EstadoAct::Error(e), &self.ctx);
@@ -655,10 +727,8 @@ impl StudioApp {
                     ui.label(RichText::new("Toca «Instalar» y luego «Instalar» en la ventana de Android. Si Android pide permitir «Instalar apps desconocidas», actívalo para NoName Studio, vuelve y toca «Instalar» otra vez.").small().color(DIM));
                     ui.add_space(6.0);
                     if ui.add(egui::Button::new(RichText::new("Instalar").strong()).min_size(Vec2::new(170.0, alto))).clicked() {
-                        // guarda el proyecto antes: Android cierra la app al instalar
-                        if self.cambios {
-                            self.guardar(false);
-                        }
+                        // guarda tu trabajo antes (Android cierra la app al instalar) y se abre en la nueva
+                        self.guardar_para_actualizar();
                         self.save_settings();
                         actualizar::instalar(&destino);
                     }

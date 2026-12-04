@@ -73,6 +73,9 @@ pub fn run_desktop(autotest: bool, plugins: Option<String>, archivo: Option<std:
             let mut app = StudioApp::new(cc, Platform { data_dir, export_dir, audio_dir: None, mobile: movil.is_some() });
             if let Some(f) = archivo {
                 app.abrir_al_iniciar(f);
+            } else {
+                // se reinició para actualizarse: sigue con el trabajo que tenías abierto
+                app.continuar_tras_actualizar();
             }
             if autotest {
                 app.autotest = Some(AutoTest { frame: 0, log: vec![] });
@@ -119,6 +122,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             let mut app = StudioApp::new(cc, Platform { data_dir: internal, export_dir, audio_dir: Some(audio_dir), mobile: true });
             if let Some(f) = archivo {
                 app.abrir_al_iniciar(f);
+            } else {
+                app.continuar_tras_actualizar();
             }
             Ok(Box::new(app))
         }),

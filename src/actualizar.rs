@@ -272,6 +272,30 @@ pub fn accesos_directos(carpetas_viejas: impl FnOnce(Vec<std::path::PathBuf>) + 
     });
 }
 
+/// Comienzo del aviso de que lo publicado no es más nuevo (para no volver a bajarlo).
+pub const NO_ES_NUEVA: &str = "lo publicado en GitHub todavía es la versión";
+
+/// Versión escrita en las propiedades de un .exe de Windows (la «ProductVersion» que pone build.rs).
+pub fn version_de_exe(datos: &[u8]) -> Option<String> {
+    let clave: Vec<u8> = "ProductVersion".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    let i = datos.windows(clave.len()).rposition(|w| w == clave.as_slice())? + clave.len();
+    // después de la clave: su cero final y el relleno, y luego el valor (UTF-16 hasta un cero)
+    let mut j = i;
+    while j + 1 < datos.len() && datos[j] == 0 && datos[j + 1] == 0 {
+        j += 2;
+    }
+    let mut v = String::new();
+    while j + 1 < datos.len() && v.len() < 32 {
+        let c = u16::from_le_bytes([datos[j], datos[j + 1]]);
+        if c == 0 {
+            break;
+        }
+        v.push(char::from_u32(c as u32)?);
+        j += 2;
+    }
+    (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(v)
+}
+
 /// Baja el .exe nuevo junto al actual. `avance` recibe 0..1.
 #[cfg(not(target_os = "android"))]
 pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<std::path::PathBuf, String> {
@@ -279,7 +303,8 @@ pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<std::path::PathBuf, Stri
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let nuevo = exe.with_file_name(format!("{stem}.nuevo.exe"));
-    let mut r = agente(None).get(&n.url).call().map_err(texto_error)?;
+    // con límite: si la conexión se queda colgada no se queda «bajando» para siempre
+    let mut r = agente(Some(Duration::from_secs(20 * 60))).get(&n.url).call().map_err(texto_error)?;
     let total = r.body().content_length().unwrap_or(n.tam).max(1);
     let mut lector = r.body_mut().with_config().limit(2_000_000_000).reader();
     let mut f = std::fs::File::create(&nuevo).map_err(|e| format!("no se pudo escribir en la carpeta de la app: {e}"))?;
@@ -301,6 +326,14 @@ pub fn bajar(n: &Nueva, avance: &dyn Fn(f32)) -> Result<std::path::PathBuf, Stri
     if !ok {
         let _ = std::fs::remove_file(&nuevo);
         return Err("la descarga llegó incompleta; vuelve a intentarlo".into());
+    }
+    // que de verdad sea más nueva: si se publicó el número nuevo sin el .exe nuevo, instalarla dejaría
+    // la misma versión y la app la volvería a bajar cada vez
+    if let Some(v) = std::fs::read(&nuevo).ok().and_then(|d| version_de_exe(&d)) {
+        if !es_mas_nueva(&v, version_actual()) {
+            let _ = std::fs::remove_file(&nuevo);
+            return Err(format!("{NO_ES_NUEVA} {v} (falta subir el programa de la {})", n.version));
+        }
     }
     Ok(nuevo)
 }
@@ -560,6 +593,12 @@ mod pruebas {
         assert!(es_mas_nueva("1.10.0", "1.9.3"));
         assert!(!es_mas_nueva("v1.1.0", "1.1.0"));
         assert!(!es_mas_nueva("1.0.9", "1.1.0"));
+    }
+    #[test]
+    fn version_exe() {
+        let mut d = b"MZ....".to_vec();
+        d.extend("ProductVersion\u{0}\u{0}1.2.7\u{0}".encode_utf16().flat_map(|c| c.to_le_bytes()));
+        assert_eq!(version_de_exe(&d).as_deref(), Some("1.2.7"));
     }
     #[test]
     fn notas() {
