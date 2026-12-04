@@ -118,10 +118,12 @@ pub fn limpiar() {
     }
 }
 
-/// Script que deja los accesos directos de la app (escritorio, menú Inicio y barra de tareas) apuntando
-/// a este .exe: si una versión nueva se abre desde otra carpeta (p. ej. Descargas), el acceso directo
-/// viejo deja de abrir la versión vieja. En el escritorio quita los repetidos. Si no hay ninguno y es la
-/// primera vez, crea uno.
+/// Script de los accesos directos de la app (escritorio, menú Inicio y barra de tareas).
+/// - `NN_MODO=listar`: escribe «ANTES <destino>» por cada acceso directo de la app y las carpetas
+///   «DESCARGAS <ruta>» y «ESCRITORIO <ruta>».
+/// - `NN_MODO=aplicar`: el del escritorio se borra y se crea uno nuevo («NoName Studio») que abre `NN_EXE`
+///   (también si había varios); los del menú Inicio y la barra de tareas pasan a abrir `NN_EXE`. Si no hay
+///   ninguno y `NN_CREAR=1`, crea el del escritorio.
 #[cfg(windows)]
 const SCRIPT_ACCESOS: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
@@ -132,62 +134,141 @@ $lnks = @()
 $lnks += Get-ChildItem -LiteralPath $esc -Filter *.lnk
 $lnks += Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Recurse -Filter *.lnk
 $lnks += Get-ChildItem -LiteralPath "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar" -Filter *.lnk
-$hay = 0; $enEsc = 0; $cambios = 0
-foreach ($l in $lnks) {
-    if (-not $l) { continue }
-    $s = $sh.CreateShortcut($l.FullName)
-    if ([IO.Path]::GetFileName($s.TargetPath) -notmatch '^NoNameStudio( \(\d+\))?\.exe$') { continue }
-    $hay++
-    if ($l.DirectoryName -eq $esc) {
-        $enEsc++
-        if ($enEsc -gt 1) { Remove-Item -LiteralPath $l.FullName; $cambios++; continue }
-    }
-    if ($s.TargetPath -ne $exe -or $s.IconLocation -ne "$exe,0") {
-        $s.TargetPath = $exe; $s.WorkingDirectory = Split-Path $exe; $s.IconLocation = "$exe,0"; $s.Save(); $cambios++
-    }
+$mios = @($lnks | Where-Object { $_ } | Where-Object { [IO.Path]::GetFileName($sh.CreateShortcut($_.FullName).TargetPath) -match '^NoNameStudio( \(\d+\))?\.exe$' })
+if ($env:NN_MODO -eq 'listar') {
+    foreach ($l in $mios) { 'ANTES ' + $sh.CreateShortcut($l.FullName).TargetPath }
+    'DESCARGAS ' + (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path
+    'ESCRITORIO ' + $esc
+    exit 0
 }
-if ($hay -eq 0 -and $env:NN_CREAR -eq '1') {
-    $s = $sh.CreateShortcut((Join-Path $esc 'NoName Studio.lnk'))
-    $s.TargetPath = $exe; $s.WorkingDirectory = Split-Path $exe; $s.IconLocation = "$exe,0"; $s.Save(); $cambios++
+function Poner($s) { $s.TargetPath = $exe; $s.WorkingDirectory = Split-Path $exe; $s.IconLocation = "$exe,0"; $s.Description = 'NoName Studio'; $s.Save() }
+$cambios = 0
+$enEsc = @($mios | Where-Object { $_.DirectoryName -eq $esc })
+$nuevo = Join-Path $esc 'NoName Studio.lnk'
+$malEsc = ($enEsc.Count -gt 1) -or @($enEsc | Where-Object { $_.FullName -ne $nuevo -or $sh.CreateShortcut($_.FullName).TargetPath -ne $exe -or $sh.CreateShortcut($_.FullName).IconLocation -ne "$exe,0" }).Count -gt 0
+if ($malEsc -or ($mios.Count -eq 0 -and $env:NN_CREAR -eq '1')) {
+    # el viejo se borra y queda uno nuevo
+    foreach ($l in $enEsc) { Remove-Item -LiteralPath $l.FullName -Force }
+    Poner ($sh.CreateShortcut($nuevo)); $cambios++
+}
+foreach ($l in @($mios | Where-Object { $_.DirectoryName -ne $esc })) {
+    $s = $sh.CreateShortcut($l.FullName)
+    if ($s.TargetPath -ne $exe -or $s.IconLocation -ne "$exe,0") { Poner $s; $cambios++ }
 }
 # que Windows vuelva a dibujar los iconos (si no, a veces queda el viejo)
 if ($cambios -gt 0) { & "$env:SystemRoot\System32\ie4uinit.exe" -show }
 "#;
 
-/// Al abrir la app: pone sus accesos directos apuntando a este .exe (en otro hilo). Una versión más vieja
-/// que la última que lo hizo no los toca, y tampoco las pruebas desde `target\`.
+#[cfg(windows)]
+fn correr_accesos(modo: &str, exe: &str, crear: bool) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT_ACCESOS])
+        .env("NN_MODO", modo)
+        .env("NN_EXE", exe)
+        .env("NN_CREAR", if crear { "1" } else { "0" })
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000);
+    let out = c.output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// ¿La carpeta es una instalación de la app (la del instalador o una con el motor de IA)?
+#[cfg(windows)]
+fn es_instalacion(dir: &std::path::Path) -> bool {
+    dir.join("motor").join("python").join("python.exe").is_file() || dir.join("unins000.exe").is_file()
+}
+
+/// Al abrir una versión nueva (en otro hilo):
+/// - si la versión vieja estaba instalada (con su motor) en otra carpeta, el .exe nuevo se copia encima
+///   del viejo, y así no hay que volver a bajar ni a copiar el motor;
+/// - el acceso directo viejo del escritorio se borra y se crea uno nuevo; los del menú Inicio y la barra
+///   de tareas pasan a abrir la versión nueva;
+/// - se borran los instaladores y .exe viejos de NoName Studio que quedaron en Descargas y el escritorio.
+///
+/// `carpetas_viejas` recibe las carpetas de las versiones anteriores (para buscar ahí el motor).
+/// Una versión más vieja que la última que hizo esto no toca nada, y tampoco las pruebas desde `target\`.
 #[cfg(not(target_os = "android"))]
-pub fn accesos_directos() {
+pub fn accesos_directos(carpetas_viejas: impl FnOnce(Vec<std::path::PathBuf>) + Send + 'static) {
+    #[cfg(not(windows))]
+    let _ = carpetas_viejas;
     #[cfg(windows)]
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
+        use std::path::PathBuf;
         let Ok(exe) = std::env::current_exe() else { return };
         let ruta = exe.to_string_lossy().to_string();
         let nombre = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if ruta.to_lowercase().contains("\target\\") || !nombre.starts_with("nonamestudio") || nombre.contains("viejo") || nombre.contains("nuevo") || nombre.contains("piano") {
+        if ruta.to_lowercase().contains("\\target\\") || !nombre.starts_with("nonamestudio") || nombre.contains("viejo") || nombre.contains("nuevo") || nombre.contains("piano") {
             return;
         }
         let Ok(local) = std::env::var("LOCALAPPDATA") else { return };
-        let carpeta = std::path::PathBuf::from(local).join("NoName Studio");
+        let carpeta = PathBuf::from(local).join("NoName Studio");
         let marca = carpeta.join("acceso_directo.txt");
         let anterior = std::fs::read_to_string(&marca).ok().map(|t| t.trim().to_string());
         let actual = version_actual();
         if anterior.as_deref().is_some_and(|v| es_mas_nueva(v, actual)) {
             return;
         }
-        let mut c = std::process::Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT_ACCESOS])
-            .env("NN_EXE", &ruta)
-            .env("NN_CREAR", if anterior.is_none() { "1" } else { "0" })
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
+        let Some(lista) = correr_accesos("listar", &ruta, false) else { return };
+        let mut viejos: Vec<PathBuf> = vec![];
+        let mut limpiar_en: Vec<PathBuf> = vec![];
+        for l in lista.lines().map(str::trim) {
+            if let Some(r) = l.strip_prefix("ANTES ") {
+                let p = PathBuf::from(r);
+                if p != exe && !viejos.contains(&p) {
+                    viejos.push(p);
+                }
+            } else if let Some(r) = l.strip_prefix("DESCARGAS ").or_else(|| l.strip_prefix("ESCRITORIO ")) {
+                limpiar_en.push(PathBuf::from(r));
+            }
         }
-        if c.status().is_ok_and(|s| s.success()) {
-            let _ = std::fs::create_dir_all(&carpeta);
-            let _ = std::fs::write(&marca, actual);
+        // si la versión vieja está instalada en otra carpeta, esta toma su lugar
+        let mut destino = exe.clone();
+        if !exe.parent().is_some_and(es_instalacion) {
+            if let Some(v) = viejos.iter().find(|v| v.is_file() && v.parent().is_some_and(es_instalacion)) {
+                if std::fs::copy(&exe, v).is_ok() {
+                    destino = v.clone();
+                }
+            }
         }
+        let dest_txt = destino.to_string_lossy().to_string();
+        if correr_accesos("aplicar", &dest_txt, anterior.is_none()).is_none() {
+            return;
+        }
+        // instaladores y copias viejas en Descargas y el escritorio
+        let fecha = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mia = fecha(&exe);
+        for dir in &limpiar_en {
+            let Ok(entradas) = std::fs::read_dir(dir) else { continue };
+            for e in entradas.flatten() {
+                let p = e.path();
+                if p == exe || p == destino || !p.is_file() {
+                    continue;
+                }
+                let n = e.file_name().to_string_lossy().to_string();
+                let Some(sin_ext) = n.strip_suffix(".exe").or_else(|| n.strip_suffix(".EXE")) else { continue };
+                // «NoNameStudio (2)» → «NoNameStudio»
+                let base = match sin_ext.rfind(" (") {
+                    Some(i) if sin_ext.ends_with(')') && sin_ext[i + 2..sin_ext.len() - 1].chars().all(|c| c.is_ascii_digit()) => &sin_ext[..i],
+                    _ => sin_ext,
+                };
+                let borrar = if let Some(v) = base.strip_prefix("NoNameStudio-Setup-") {
+                    // instalador de esta versión o de una anterior
+                    v.chars().all(|c| c.is_ascii_digit() || c == '.') && !es_mas_nueva(v, actual)
+                } else if base == "NoNameStudio" {
+                    // otra copia del programa que no es más nueva que esta
+                    matches!((fecha(&p), mia), (Some(a), Some(b)) if a <= b)
+                } else {
+                    false
+                };
+                if borrar {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(&carpeta);
+        let _ = std::fs::write(&marca, actual);
+        carpetas_viejas(viejos.iter().filter_map(|v| v.parent().map(|d| d.to_path_buf())).collect());
     });
 }
 

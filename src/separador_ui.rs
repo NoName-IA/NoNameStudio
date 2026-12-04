@@ -44,6 +44,34 @@ try:
 except Exception as e:
     print("ERROR No se pudo cargar audio-separator: %s" % e, flush=True)
     sys.exit(2)
+# la descarga de cada modelo avisa su avance por stdout («MODELO nombre», «BAJANDO hecho total»)
+try:
+    import time
+    import audio_separator.separator.separator as _modulo
+    class _Avance:
+        def __init__(self, total=0, **k):
+            self.total, self.n, self.t = int(total or 0), 0, 0.0
+            print("BAJANDO 0 %d" % self.total, flush=True)
+        def update(self, n):
+            self.n += n
+            if time.time() - self.t > 0.2 or self.n >= self.total:
+                self.t = time.time()
+                print("BAJANDO %d %d" % (self.n, self.total), flush=True)
+        def close(self):
+            print("BAJADO", flush=True)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            self.close()
+    _modulo.tqdm = _Avance
+    _original = Separator.download_file_if_not_exists
+    def _bajar(self, url, output_path, *a, **k):
+        if not os.path.isfile(output_path):
+            print("MODELO %s" % os.path.basename(output_path), flush=True)
+        return _original(self, url, output_path, *a, **k)
+    Separator.download_file_if_not_exists = _bajar
+except Exception:
+    pass
 CONOCIDOS = ["vocals", "instrumental", "drums", "bass", "guitar", "piano", "other"]
 def tipo(f):
     # la segunda etapa repite el nombre de la primera: vale el último que aparece
@@ -200,6 +228,56 @@ pub(super) struct Trabajo {
     pub etapa: Arc<Mutex<String>>,
     pub cancelar: Arc<AtomicBool>,
     pub inicio: Instant,
+    /// el modelo de IA que se está bajando (la primera vez): (nombre, bajado, total, cuándo empezó)
+    pub descarga: Arc<Mutex<Option<(String, u64, u64, Instant)>>>,
+}
+
+/// Una instalación en marcha (Python, el separador con IA o el lector de notas), con lo que se va bajando.
+#[derive(Default)]
+pub(super) struct Instalacion {
+    /// qué se hace ahora («Descargando Python», «Descargando el motor de IA»…)
+    pub titulo: Mutex<String>,
+    /// el archivo o paquete de ahora, o el error al final
+    pub detalle: Mutex<String>,
+    pub paso: AtomicU32,
+    pub pasos: AtomicU32,
+    /// bytes del archivo que se baja ahora y su tamaño (0 = no se sabe / no se baja nada)
+    pub bajado: std::sync::atomic::AtomicU64,
+    pub total: std::sync::atomic::AtomicU64,
+    /// bytes de los archivos ya terminados en este paso, y cuánto se calcula que baja el paso entero
+    pub acumulado: std::sync::atomic::AtomicU64,
+    pub estimado: std::sync::atomic::AtomicU64,
+    /// cuándo empezó el paso (para la velocidad)
+    pub desde: Mutex<Option<Instant>>,
+    pub fin: Mutex<Option<bool>>,
+}
+
+impl Instalacion {
+    fn poner(&self, titulo: &str, detalle: &str) {
+        if let Ok(mut t) = self.titulo.lock() {
+            *t = titulo.to_string();
+        }
+        if let Ok(mut d) = self.detalle.lock() {
+            *d = detalle.to_string();
+        }
+    }
+    /// Empieza un paso nuevo que baja unos `estimado` bytes.
+    fn paso_nuevo(&self, n: u32, titulo: &str, estimado: u64) {
+        self.paso.store(n, Ordering::Relaxed);
+        self.poner(titulo, "");
+        for x in [&self.bajado, &self.total, &self.acumulado] {
+            x.store(0, Ordering::Relaxed);
+        }
+        self.estimado.store(estimado, Ordering::Relaxed);
+        if let Ok(mut d) = self.desde.lock() {
+            *d = Some(Instant::now());
+        }
+    }
+    /// Terminó de bajar el archivo de ahora.
+    fn archivo_listo(&self) {
+        let t = self.total.swap(0, Ordering::Relaxed).max(self.bajado.swap(0, Ordering::Relaxed));
+        self.acumulado.fetch_add(t, Ordering::Relaxed);
+    }
 }
 
 /// Lo que vuelve del hilo.
@@ -246,7 +324,7 @@ pub(super) struct Separador {
     pub revisado: bool,
     pub trabajo: Option<Trabajo>,
     /// instalación en marcha: última línea y si terminó (Some(true) = bien)
-    pub instalando: Option<(Arc<Mutex<String>>, Arc<Mutex<Option<bool>>>)>,
+    pub instalando: Option<Arc<Instalacion>>,
     pub resumen: Option<Resumen>,
 }
 
@@ -277,9 +355,41 @@ impl Default for Separador {
 pub(super) fn motor_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    [dir.join("motor"), dir.join("..").join("..").join("motor"), dir.join("..").join("..").join("..").join("motor")]
-        .into_iter()
-        .find(|m| m.join("python").join("python.exe").is_file())
+    let mut lugares = vec![dir.join("motor"), dir.join("..").join("..").join("motor"), dir.join("..").join("..").join("..").join("motor")];
+    // el motor de una versión anterior que ya está en la PC (si esta versión se abrió desde otra carpeta,
+    // p. ej. Descargas): el que se recordó, el del instalador y los de las carpetas de los accesos directos viejos
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        if let Ok(t) = std::fs::read_to_string(motor_recordado()?) {
+            lugares.extend(t.lines().map(|l| PathBuf::from(l.trim())).filter(|p| !p.as_os_str().is_empty()));
+        }
+        lugares.push(local.join("Programs").join("NoName Studio").join("motor"));
+    }
+    lugares.into_iter().find(|m| m.join("python").join("python.exe").is_file())
+}
+
+/// Archivo donde se anota la carpeta del motor, para que otra copia de la app (una versión nueva abierta
+/// desde otra carpeta) lo encuentre y no lo tenga que volver a bajar.
+#[cfg(not(target_os = "android"))]
+fn motor_recordado() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("NoName Studio").join("motor_ruta.txt"))
+}
+
+/// Anota dónde está el motor (si hay uno junto a esta copia o en `extra`, p. ej. la carpeta de una
+/// versión anterior que apuntaban los accesos directos).
+#[cfg(not(target_os = "android"))]
+pub(crate) fn recordar_motor(extra: &[PathBuf]) {
+    let Some(archivo) = motor_recordado() else { return };
+    let hallado = extra.iter().map(|d| d.join("motor")).find(|m| m.join("python").join("python.exe").is_file()).or_else(motor_dir);
+    if let Some(m) = hallado {
+        let m = std::fs::canonicalize(&m).unwrap_or(m);
+        let txt = m.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        if std::fs::read_to_string(&archivo).ok().as_deref().map(str::trim) != Some(txt.as_str()) {
+            if let Some(d) = archivo.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(&archivo, txt);
+        }
+    }
 }
 
 /// Python portátil oficial de python.org (la misma versión que el motor de la app): la app lo baja y lo
@@ -323,17 +433,22 @@ fn python() -> std::process::Command {
     c
 }
 
-/// Baja un archivo a `ruta` mostrando el avance en `linea`.
+/// Baja un archivo a `ruta` y va anotando el avance en `inst`.
 #[cfg(not(target_os = "android"))]
-fn bajar_archivo(url: &str, ruta: &Path, texto: &str, avisar: &dyn Fn(String)) -> Result<(), String> {
-    avisar(format!("{texto}…"));
+fn bajar_archivo(url: &str, ruta: &Path, nombre: &str, inst: &Instalacion, ctx: &Option<egui::Context>) -> Result<(), String> {
+    if let Ok(mut d) = inst.detalle.lock() {
+        *d = nombre.to_string();
+    }
     let agente: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).user_agent("NoNameStudio").build().into();
     let mut r = agente.get(url).call().map_err(|e| format!("no se pudo bajar {url} ({e}); revisa tu conexión"))?;
     let total: u64 = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    inst.total.store(total, Ordering::Relaxed);
+    inst.bajado.store(0, Ordering::Relaxed);
     let mut lector = r.body_mut().with_config().limit(500_000_000).reader();
     let mut archivo = std::fs::File::create(ruta).map_err(|e| format!("no se pudo guardar {}: {e}", ruta.display()))?;
     let mut buf = vec![0u8; 64 * 1024];
-    let (mut bajado, mut ultimo) = (0u64, u64::MAX);
+    let mut bajado = 0u64;
+    let mut ultimo = Instant::now();
     loop {
         let n = lector.read(&mut buf).map_err(|e| format!("se cortó la descarga ({e}); revisa tu conexión"))?;
         if n == 0 {
@@ -341,15 +456,18 @@ fn bajar_archivo(url: &str, ruta: &Path, texto: &str, avisar: &dyn Fn(String)) -
         }
         std::io::Write::write_all(&mut archivo, &buf[..n]).map_err(|e| format!("no se pudo guardar {}: {e}", ruta.display()))?;
         bajado += n as u64;
-        let paso = if total > 0 { bajado * 100 / total } else { bajado / 1_000_000 };
-        if paso != ultimo {
-            ultimo = paso;
-            avisar(if total > 0 { format!("{texto}… {paso}%") } else { format!("{texto}… {paso} MB") });
+        inst.bajado.store(bajado, Ordering::Relaxed);
+        if ultimo.elapsed() > Duration::from_millis(100) {
+            ultimo = Instant::now();
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
         }
     }
     if total > 0 && bajado < total {
         return Err("la descarga quedó incompleta; revisa tu conexión".into());
     }
+    inst.archivo_listo();
     Ok(())
 }
 
@@ -377,24 +495,17 @@ fn ultimo_error(txt: &str) -> String {
 }
 
 /// Baja el Python portátil oficial de python.org y le pone pip, en la carpeta de la app (solo este usuario,
-/// sin instalador, sin tocar el Python que tenga la PC). Va escribiendo el avance en `linea`.
+/// sin instalador, sin tocar el Python que tenga la PC). Va anotando el avance en `inst`.
 #[cfg(not(target_os = "android"))]
-fn instalar_python(linea: &Mutex<String>, ctx: &Option<egui::Context>) -> Result<(), String> {
-    let avisar = |t: String| {
-        if let Ok(mut x) = linea.lock() {
-            *x = t;
-        }
-        if let Some(c) = ctx {
-            c.request_repaint();
-        }
-    };
+fn instalar_python(inst: &Instalacion, ctx: &Option<egui::Context>) -> Result<(), String> {
     let destino = python_propio_dir().ok_or("no se encontró la carpeta de datos de Windows")?;
     // lo que haya quedado de un intento anterior a medias
     let _ = std::fs::remove_dir_all(&destino);
     std::fs::create_dir_all(destino.join("Lib").join("site-packages")).map_err(|e| format!("no se pudo crear {}: {e}", destino.display()))?;
+    inst.paso_nuevo(1, "Descargando Python", 13_000_000);
     let zip = std::env::temp_dir().join("NoNameStudio-python.zip");
-    bajar_archivo(PYTHON_PORTATIL, &zip, "Bajando Python de python.org", &avisar)?;
-    avisar("Preparando Python…".into());
+    bajar_archivo(PYTHON_PORTATIL, &zip, "Python 3.13 de python.org", inst, ctx)?;
+    inst.poner("Preparando Python", "");
     // tar.exe viene con Windows 10/11 y abre .zip
     let tar = std::env::var("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe")).unwrap_or_else(|_| PathBuf::from("tar"));
     let mut c = std::process::Command::new(tar);
@@ -405,15 +516,72 @@ fn instalar_python(linea: &Mutex<String>, ctx: &Option<egui::Context>) -> Result
     // que lea sus paquetes de Lib\site-packages (como el motor de la app)
     std::fs::write(destino.join("python313._pth"), "python313.zip\r\n.\r\nLib\\site-packages\r\nimport site\r\n").map_err(|e| e.to_string())?;
     let get_pip = destino.join("get-pip.py");
-    bajar_archivo(GET_PIP, &get_pip, "Bajando pip", &avisar)?;
-    avisar("Instalando pip…".into());
+    bajar_archivo(GET_PIP, &get_pip, "pip (instalador de paquetes)", inst, ctx)?;
+    inst.poner("Preparando Python", "preparando pip");
     let mut c = std::process::Command::new(destino.join("python.exe"));
     c.arg("-s").arg(&get_pip).args(["--no-warn-script-location", "--disable-pip-version-check"]).env("PYTHONNOUSERSITE", "1").env_remove("PYTHONPATH").env_remove("PYTHONHOME");
     let r = correr(c);
     let _ = std::fs::remove_file(&get_pip);
     r.map_err(|e| format!("no se pudo instalar pip: {e}"))?;
-    avisar("Python listo. Ahora el separador con IA…".into());
     Ok(())
+}
+
+/// Corre un `pip install` y va anotando en `inst` qué paquete baja y cuánto lleva (pip con
+/// `--progress-bar raw` escribe «Downloading paquete (12.6 MB)» y luego «Progress hecho of total»).
+#[cfg(not(target_os = "android"))]
+fn pip_con_avance(args: &[&str], inst: &Instalacion, ctx: &Option<egui::Context>) -> Result<(), String> {
+    let mut h = python().args(args).arg("--progress-bar").arg("raw").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("no se pudo abrir Python: {e}"))?;
+    // el error de pip llega por stderr: se guarda para mostrarlo
+    let errores = h.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut t = String::new();
+            let _ = e.read_to_string(&mut t);
+            t
+        })
+    });
+    let mut ultimo = Instant::now();
+    if let Some(out) = h.stdout.take() {
+        for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let l = l.trim();
+            if let Some(r) = l.strip_prefix("Progress ") {
+                let mut it = r.split(" of ");
+                let a: u64 = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                let b: u64 = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                inst.bajado.store(a, Ordering::Relaxed);
+                inst.total.store(b, Ordering::Relaxed);
+                if b > 0 && a >= b {
+                    inst.archivo_listo();
+                }
+            } else if let Some(r) = l.strip_prefix("Downloading ") {
+                // «numpy-2.5.5-cp313-cp313-win_amd64.whl (12.6 MB)» → «numpy»; los .metadata no cuentan
+                if !r.contains(".metadata") {
+                    let archivo = r.split(' ').next().unwrap_or(r);
+                    let paquete = archivo.split('-').next().unwrap_or(archivo).replace('_', "-");
+                    if let Ok(mut d) = inst.detalle.lock() {
+                        *d = paquete;
+                    }
+                }
+            } else if l.starts_with("Installing collected packages") {
+                inst.archivo_listo();
+                inst.poner("Dejando listo lo que se bajó", "puede tardar un par de minutos");
+                let hecho = inst.acumulado.load(Ordering::Relaxed);
+                inst.estimado.store(hecho, Ordering::Relaxed);
+            }
+            if ultimo.elapsed() > Duration::from_millis(100) {
+                ultimo = Instant::now();
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            }
+        }
+    }
+    let bien = h.wait().map(|s| s.success()).unwrap_or(false);
+    let err = errores.and_then(|t| t.join().ok()).unwrap_or_default();
+    if bien {
+        Ok(())
+    } else {
+        Err(ultimo_error(&err))
+    }
 }
 
 /// Volumen medio en dB.
@@ -462,6 +630,7 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
     let (pa, ba) = (partes.clone(), barra.clone());
     let mut err = hijo.stderr.take().ok_or("sin stderr")?;
     let (prog, en, et) = (t.progreso.clone(), etapa_n.clone(), etapa_total.clone());
+    let bajando = t.descarga.clone();
     let errores = Arc::new(Mutex::new(String::new()));
     let errores2 = errores.clone();
     std::thread::spawn(move || {
@@ -476,7 +645,8 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
                 if ch == '\r' || ch == '\n' {
                     if let Some(i) = linea.find('%') {
                         let num: String = linea[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
-                        if let Ok(p) = num.parse::<u32>() {
+                        let en_descarga = bajando.lock().map(|d| d.is_some()).unwrap_or(false);
+                        if let Ok(p) = num.parse::<u32>().map_err(|_| ()).and_then(|p| if en_descarga { Err(()) } else { Ok(p) }) {
                             if p + 50 < ultimo {
                                 ba.fetch_add(1, Ordering::Relaxed);
                             }
@@ -526,8 +696,28 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
                 barra.store(0, Ordering::Relaxed);
                 t.progreso.store((a - 1) * 1000 / b.max(1), Ordering::Relaxed);
                 if let Ok(mut e) = t.etapa.lock() {
-                    *e = format!("{} ({a} de {b}) · la primera vez baja el modelo", it.next().unwrap_or(""));
+                    *e = format!("{} ({a} de {b})", it.next().unwrap_or(""));
                 }
+            } else if let Some(r) = l.strip_prefix("MODELO ") {
+                if let Ok(mut d) = t.descarga.lock() {
+                    *d = Some((r.to_string(), 0, 0, Instant::now()));
+                }
+            } else if let Some(r) = l.strip_prefix("BAJANDO ") {
+                let mut it = r.split(' ');
+                let a: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let b: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                if let Ok(mut d) = t.descarga.lock() {
+                    if let Some(x) = d.as_mut() {
+                        x.1 = a;
+                        x.2 = b;
+                    }
+                }
+            } else if l == "BAJADO" {
+                if let Ok(mut d) = t.descarga.lock() {
+                    *d = None;
+                }
+                // lo que siga por stderr ya es la separación
+                barra.store(0, Ordering::Relaxed);
             } else if let Some(r) = l.strip_prefix("ARCHIVO ") {
                 if let Some((tipo, ruta)) = r.split_once(' ') {
                     archivos.push((tipo.to_string(), PathBuf::from(ruta)));
@@ -588,6 +778,8 @@ impl StudioApp {
             notas.store(0, Ordering::Relaxed);
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
+                // que otra copia de la app (una versión nueva abierta desde otra carpeta) encuentre este motor
+                recordar_motor(&[]);
                 // solo cuenta el Python de la app (motor o el que bajó): el de la PC puede ser de otra versión
                 if motor_dir().is_none() && !python_propio_dir().is_some_and(|d| d.join("python.exe").is_file()) {
                     notas.store(2, Ordering::Relaxed);
@@ -623,86 +815,54 @@ impl StudioApp {
     }
 
     /// Instala audio-separator con pip (lo pide el usuario con el botón). Si no hay Python, primero baja
-    /// el instalador oficial de python.org y lo instala solo, sin ventanas.
+    /// el Python portátil de python.org. Todo va anotando su avance para la animación.
     #[cfg(not(target_os = "android"))]
     fn separador_instalar(&mut self, solo_notas: bool) {
-        let linea = Arc::new(Mutex::new("Empezando…".to_string()));
-        let fin = Arc::new(Mutex::new(None));
-        self.separador.instalando = Some((linea.clone(), fin.clone()));
-        let ctx = self.ctx.clone();
+        let inst = Arc::new(Instalacion::default());
         let falta_python = self.separador.ia.load(Ordering::Relaxed) == 3;
+        let pasos = falta_python as u32 + if solo_notas { 1 } else { 2 };
+        inst.pasos.store(pasos, Ordering::Relaxed);
+        inst.paso_nuevo(1, "Empezando", 0);
+        self.separador.instalando = Some(inst.clone());
+        let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            let terminar = |ok: bool, error: Option<String>| {
+                if let Some(e) = error {
+                    if let Ok(mut d) = inst.detalle.lock() {
+                        *d = e;
+                    }
+                }
+                if let Ok(mut f) = inst.fin.lock() {
+                    *f = Some(ok);
+                }
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            };
+            let mut n = 0;
             if falta_python {
-                if let Err(e) = instalar_python(&linea, &ctx) {
-                    if let Ok(mut x) = linea.lock() {
-                        *x = e;
-                    }
-                    if let Ok(mut f) = fin.lock() {
-                        *f = Some(false);
-                    }
-                    if let Some(c) = ctx {
-                        c.request_repaint();
-                    }
-                    return;
+                n += 1;
+                if let Err(e) = instalar_python(&inst, &ctx) {
+                    return terminar(false, Some(e));
+                }
+            }
+            let pip = ["-m", "pip", "install", "--prefer-binary", "--disable-pip-version-check", "--no-warn-script-location"];
+            if !solo_notas {
+                n += 1;
+                inst.paso_nuevo(n, "Descargando el motor de IA", 300_000_000);
+                if let Err(e) = pip_con_avance(&[&pip[..], &["audio-separator[cpu]", "audioread"]].concat(), &inst, &ctx) {
+                    return terminar(false, Some(e));
                 }
             }
             // Basic Pitch pide versiones viejas de numpy y tensorflow: se instala sin ellas y corre con onnxruntime
-            let mut pasos: Vec<Vec<&str>> = vec![];
-            let pip = ["-m", "pip", "install", "--prefer-binary", "--disable-pip-version-check", "--no-warn-script-location"];
-            if !solo_notas {
-                pasos.push([&pip[..], &["audio-separator[cpu]", "audioread"]].concat());
-            }
-            pasos.push([&pip[..], &["onnxruntime", "pretty_midi", "mir_eval", "resampy", "librosa", "scikit-learn"]].concat());
-            pasos.push([&pip[..], &["--no-deps", "basic-pitch"]].concat());
-            let mut ok = true;
-            for args in pasos {
-                let hijo = python().args(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn();
-                ok &= match hijo {
-                    Ok(mut h) => {
-                        // el error de pip llega por stderr: se guarda para mostrarlo
-                        let errores = h.stderr.take().map(|mut e| {
-                            std::thread::spawn(move || {
-                                let mut t = String::new();
-                                let _ = e.read_to_string(&mut t);
-                                t
-                            })
-                        });
-                        if let Some(out) = h.stdout.take() {
-                            for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                                if let Ok(mut x) = linea.lock() {
-                                    *x = l.chars().take(90).collect();
-                                }
-                                if let Some(c) = &ctx {
-                                    c.request_repaint();
-                                }
-                            }
-                        }
-                        let bien = h.wait().map(|s| s.success()).unwrap_or(false);
-                        let err = errores.and_then(|t| t.join().ok()).unwrap_or_default();
-                        if !bien {
-                            if let Ok(mut x) = linea.lock() {
-                                *x = ultimo_error(&err);
-                            }
-                        }
-                        bien
-                    }
-                    Err(e) => {
-                        if let Ok(mut x) = linea.lock() {
-                            *x = format!("no se pudo abrir Python: {e}");
-                        }
-                        false
-                    }
-                };
-                if !ok {
-                    break;
+            n += 1;
+            inst.paso_nuevo(n, "Descargando el lector de notas", 60_000_000);
+            for args in [[&pip[..], &["onnxruntime", "pretty_midi", "mir_eval", "resampy", "librosa", "scikit-learn"]].concat(), [&pip[..], &["--no-deps", "basic-pitch"]].concat()] {
+                if let Err(e) = pip_con_avance(&args, &inst, &ctx) {
+                    return terminar(false, Some(e));
                 }
             }
-            if let Ok(mut f) = fin.lock() {
-                *f = Some(ok);
-            }
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
+            terminar(true, None);
         });
     }
 
@@ -718,8 +878,8 @@ impl StudioApp {
             self.msg = "Elige primero una canción.".into();
             return;
         };
-        let t = Trabajo { progreso: Arc::new(AtomicU32::new(0)), etapa: Arc::new(Mutex::new("Leyendo la canción…".into())), cancelar: Arc::new(AtomicBool::new(false)), inicio: Instant::now() };
-        let hilo = Trabajo { progreso: t.progreso.clone(), etapa: t.etapa.clone(), cancelar: t.cancelar.clone(), inicio: t.inicio };
+        let t = Trabajo { progreso: Arc::new(AtomicU32::new(0)), etapa: Arc::new(Mutex::new("Leyendo la canción…".into())), cancelar: Arc::new(AtomicBool::new(false)), inicio: Instant::now(), descarga: Arc::new(Mutex::new(None)) };
+        let hilo = Trabajo { progreso: t.progreso.clone(), etapa: t.etapa.clone(), cancelar: t.cancelar.clone(), inicio: t.inicio, descarga: t.descarga.clone() };
         self.separador.trabajo = Some(t);
         self.separador.resumen = None;
         let (calidad, pistas, recrear) = (self.separador.calidad, self.separador.pistas, self.separador.recrear);
@@ -951,13 +1111,29 @@ impl StudioApp {
             let p = t.progreso.load(Ordering::Relaxed) as f32 / 1000.0;
             let etapa = t.etapa.lock().map(|e| e.clone()).unwrap_or_default();
             let seg = t.inicio.elapsed().as_secs();
-            ui.label(RichText::new(etapa).strong());
-            ui.add(egui::ProgressBar::new(p).show_percentage().animate(true));
+            let descarga = t.descarga.lock().ok().and_then(|d| d.clone());
+            if let Some((nombre, hecho, total, desde)) = descarga {
+                // la primera vez: se baja el modelo de IA antes de separar
+                ui.horizontal(|ui| {
+                    anim_descarga(ui, 44.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Descargando el modelo de IA").strong());
+                        ui.label(RichText::new(format!("{nombre} · solo la primera vez")).small().color(DIM));
+                    });
+                });
+                let frac = (total > 0).then(|| hecho as f32 / total as f32);
+                barra_avance(ui, frac, &texto_bajado(hecho, total, desde.elapsed().as_secs_f32()));
+            } else {
+                anim_separar(ui, self.separador.pistas, p);
+                ui.label(RichText::new(etapa).strong());
+                barra_avance(ui, Some(p), &format!("{:.0} %", p * 100.0));
+            }
             ui.label(RichText::new(format!("{}:{:02} · en la PC sin tarjeta de video puede tardar varios minutos por canción; puedes seguir usando el estudio.", seg / 60, seg % 60)).small().color(DIM));
             if ui.add(egui::Button::new("Cancelar").min_size(Vec2::new(0.0, alto))).clicked() {
                 t.cancelar.store(true, Ordering::Relaxed);
             }
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            // las animaciones necesitan cuadros seguidos
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }
         // ---- canción
@@ -1030,33 +1206,31 @@ impl StudioApp {
         #[cfg(not(target_os = "android"))]
         match ia {
             0 => {
-                ui.label(RichText::new("Revisando si el separador con IA está instalado…").small().color(DIM));
+                ui.label(RichText::new("Buscando el motor de IA…").small().color(DIM));
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             }
             1 => {}
             _ => {
-                let txt = if ia == 3 { "Para la separación con IA hace falta Python y el paquete audio-separator: la app los baja e instala sola." } else { "El separador con IA (audio-separator) no está instalado." };
-                ui.label(RichText::new(txt).small().color(ACCENT2));
-                if let Some((linea, fin)) = self.separador.instalando.clone() {
-                    let terminado = fin.lock().ok().and_then(|f| *f);
-                    match terminado {
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new(linea.lock().map(|l| l.clone()).unwrap_or_default()).small());
-                            });
-                        }
-                        Some(ok) => {
-                            self.separador.instalando = None;
-                            self.msg = if ok { "Separador con IA instalado.".into() } else { format!("No se pudo instalar el separador con IA: {}", linea.lock().map(|l| l.clone()).unwrap_or_default()) };
-                            self.separador_revisar();
-                        }
-                    }
-                } else {
-                    let boton = if ia == 3 { "Instalar Python y el separador con IA (baja unos 320 MB de Internet)" } else { "Instalar el separador con IA (baja unos 300 MB de Internet)" };
+                let txt = if ia == 3 { "La separación con IA necesita el motor de IA: la app lo baja sola de Internet (solo una vez)." } else { "Falta bajar el motor de IA (solo una vez)." };
+                if self.separador.instalando.is_none() {
+                    ui.label(RichText::new(txt).small().color(ACCENT2));
+                    let boton = if ia == 3 { "Descargar el motor de IA (unos 320 MB)" } else { "Descargar el motor de IA (unos 300 MB)" };
                     if ui.add(egui::Button::new(boton).min_size(Vec2::new(0.0, alto))).on_hover_text(if ia == 3 { PYTHON_PORTATIL } else { "" }).clicked() {
                         self.separador_instalar(false);
                     }
+                }
+            }
+        }
+        // descarga e instalación en marcha (Python, motor de IA o lector de notas)
+        #[cfg(not(target_os = "android"))]
+        if let Some(inst) = self.separador.instalando.clone() {
+            let terminado = inst.fin.lock().ok().and_then(|f| *f);
+            match terminado {
+                None => panel_instalacion(ui, &inst),
+                Some(ok) => {
+                    self.separador.instalando = None;
+                    self.msg = if ok { "Separador con IA listo.".into() } else { format!("No se pudo preparar el separador con IA: {}", inst.detalle.lock().map(|l| l.clone()).unwrap_or_default()) };
+                    self.separador_revisar();
                 }
             }
         }
@@ -1085,7 +1259,7 @@ impl StudioApp {
                 0 => {}
                 _ => {
                     ui.label(RichText::new("Para leer las notas reales de cada pista hace falta Basic Pitch (lector de notas con IA).").small().color(DIM));
-                    if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Instalar el lector de notas (unos 60 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
+                    if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Descargar el lector de notas (unos 60 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
                         self.separador_instalar(true);
                     }
                 }
@@ -1229,4 +1403,205 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
         }
     }
     Ok(Separado { cancion, pistas: pistas_out, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string() })
+}
+
+// ============================ animaciones ============================
+
+/// «4,2 MB de 12,6 MB · 3,1 MB/s» (o solo lo bajado si no se sabe el total).
+fn texto_bajado(hecho: u64, total: u64, seg: f32) -> String {
+    let mb = |b: u64| {
+        let m = b as f32 / 1_000_000.0;
+        if m < 10.0 {
+            format!("{m:.1} MB").replace('.', ",")
+        } else {
+            format!("{m:.0} MB")
+        }
+    };
+    let vel = if seg > 0.5 { format!(" · {}/s", mb((hecho as f32 / seg) as u64)) } else { String::new() };
+    // algunos servidores dan el tamaño comprimido: nunca más del 100 %
+    let total = if total > 0 { total.max(hecho) } else { 0 };
+    if total > 0 {
+        format!("{} % · {} de {}{vel}", hecho * 100 / total, mb(hecho), mb(total))
+    } else {
+        format!("{}{vel}", mb(hecho))
+    }
+}
+
+fn suave(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn gris(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t).round() as u8
+}
+
+/// Barra de avance: el relleno con un brillo que lo recorre y el texto encima (oscuro sobre lo lleno,
+/// claro sobre lo vacío). Si no se sabe cuánto falta (`None`), un tramo que va y viene.
+fn barra_avance(ui: &mut Ui, frac: Option<f32>, texto: &str) {
+    let alto = 20.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), alto), egui::Sense::hover());
+    let t = ui.input(|i| i.time) as f32;
+    let radio = (alto / 2.0) as u8;
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, radio, Color32::from_gray(38));
+    let lleno = match frac {
+        // sin avance todavía: solo el fondo (un relleno mínimo parecería una perilla)
+        Some(f) if f < 0.01 => Rect::from_min_size(rect.min, Vec2::new(0.0, alto)),
+        Some(f) => Rect::from_min_size(rect.min, Vec2::new((rect.width() * f.clamp(0.0, 1.0)).max(alto), alto)),
+        None => {
+            let ancho = rect.width() * 0.3;
+            let x = rect.left() + (rect.width() - ancho) * (0.5 - 0.5 * (t * 2.2).cos());
+            Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(ancho, alto))
+        }
+    };
+    if lleno.width() > 0.5 {
+        p.rect_filled(lleno, radio, ACCENT2);
+    }
+    // brillo que cruza el relleno
+    let pl = ui.painter_at(lleno);
+    let x = lleno.left() - 40.0 + (t * 0.7).fract() * (lleno.width() + 80.0);
+    for k in 0..8 {
+        let d = k as f32 * 4.0;
+        let a = (60 - k * 7) as u8;
+        pl.rect_filled(Rect::from_min_max(Pos2::new(x - d - 4.0, lleno.top()), Pos2::new(x - d, lleno.bottom())), 0, Color32::from_white_alpha(a));
+        pl.rect_filled(Rect::from_min_max(Pos2::new(x + d, lleno.top()), Pos2::new(x + d + 4.0, lleno.bottom())), 0, Color32::from_white_alpha(a));
+    }
+    let fuente = egui::FontId::proportional(11.5);
+    pl.text(rect.center(), egui::Align2::CENTER_CENTER, texto, fuente.clone(), Color32::from_gray(15));
+    for vacio in [Rect::from_min_max(rect.min, Pos2::new(lleno.left(), rect.bottom())), Rect::from_min_max(Pos2::new(lleno.right(), rect.top()), rect.max)] {
+        if vacio.width() > 0.5 {
+            ui.painter_at(vacio).text(rect.center(), egui::Align2::CENTER_CENTER, texto, fuente.clone(), Color32::from_gray(220));
+        }
+    }
+}
+
+/// Una flecha que cae una y otra vez en una bandeja (algo se está bajando).
+fn anim_descarga(ui: &mut Ui, lado: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(lado), egui::Sense::hover());
+    let p = ui.painter_at(rect.expand(2.0));
+    let t = ui.input(|i| i.time) as f32;
+    let c = rect.center();
+    p.circle_filled(c, lado / 2.0, Color32::from_gray(34));
+    let fase = (t * 0.9).fract();
+    // la bandeja se hunde un poco cuando cae la flecha
+    let golpe = if fase > 0.68 { ((fase - 0.68) / 0.32 * std::f32::consts::PI).sin() * 2.5 } else { 0.0 };
+    let (w, yb) = (lado * 0.46, rect.top() + lado * 0.72 + golpe);
+    let trazo = egui::Stroke::new(2.5, ACCENT);
+    p.line(vec![Pos2::new(c.x - w / 2.0, yb - 7.0), Pos2::new(c.x - w / 2.0, yb), Pos2::new(c.x + w / 2.0, yb), Pos2::new(c.x + w / 2.0, yb - 7.0)], trazo);
+    // la flecha: entra arriba, acelera al caer y se apaga al llegar
+    let caida = (fase / 0.7).min(1.0);
+    let y = rect.top() + lado * 0.2 + (yb - 5.0 - rect.top() - lado * 0.2) * caida * caida;
+    let alfa = (suave(0.0, 0.12, fase) * (1.0 - suave(0.6, 0.72, fase)) * 255.0) as u8;
+    let col = Color32::from_white_alpha(alfa).gamma_multiply(0.9);
+    let flecha = egui::Stroke::new(2.5, col);
+    p.line_segment([Pos2::new(c.x, y - lado * 0.24), Pos2::new(c.x, y)], flecha);
+    p.line(vec![Pos2::new(c.x - 5.5, y - 5.5), Pos2::new(c.x, y), Pos2::new(c.x + 5.5, y - 5.5)], flecha);
+}
+
+/// Una onda que corre de izquierda a derecha y se abre en las pistas que se están separando
+/// (voz, batería, bajo…), cada una con su propio movimiento.
+fn anim_separar(ui: &mut Ui, pistas: u8, avance: f32) {
+    let n = pistas.clamp(2, 6) as usize;
+    let nombres: &[&str] = match n {
+        2 => &["voz", "instrumental"],
+        6 => &["voz", "batería", "bajo", "guitarra", "piano", "otros"],
+        _ => &["voz", "batería", "bajo", "otros"],
+    };
+    let alto = 84.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), alto), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 10, Color32::from_gray(22));
+    let t = ui.input(|i| i.time) as f32;
+    let area = rect.shrink2(Vec2::new(10.0, 8.0));
+    let carril = area.height() / n as f32;
+    let tonos = [235u8, 200, 170, 215, 150, 185];
+    let cols = (area.width() / 4.0) as usize;
+    for i in 0..cols {
+        let u = i as f32 / cols as f32;
+        let x = area.left() + u * area.width();
+        // a la izquierda es una sola mezcla; entre el 30 % y el 65 % se abre en pistas
+        let s = suave(0.3, 0.65, u);
+        // lo ya separado brilla un poco más
+        let luz = if u < 0.3 + 0.7 * avance { 1.0 } else { 0.72 };
+        let mezcla = ((u * 21.0 - t * 4.2).sin() * 0.5 + 0.5) * ((u * 7.7 - t * 1.9).sin() * 0.3 + 0.7);
+        for k in 0..n {
+            let fk = k as f32;
+            let y = area.center().y + (fk - (n as f32 - 1.0) / 2.0) * carril * s;
+            let propia = (u * (11.0 + fk * 6.0) - t * (3.0 + fk * 0.8) + fk).sin() * 0.5 + 0.5;
+            let a = mezcla + (propia - mezcla) * s;
+            let h_max = area.height() * 0.9 + (carril * 0.8 - area.height() * 0.9) * s;
+            let h = h_max * (0.12 + 0.88 * a);
+            let g = gris(225, tonos[k % tonos.len()], s);
+            let col = Color32::from_gray(g).gamma_multiply(luz * (0.55 + 0.45 * s));
+            p.line_segment([Pos2::new(x, y - h / 2.0), Pos2::new(x, y + h / 2.0)], egui::Stroke::new(2.0, col));
+        }
+    }
+    // el nombre de cada pista a la derecha
+    let fuente = egui::FontId::proportional(10.5);
+    for (k, nombre) in nombres.iter().enumerate() {
+        let y = area.center().y + (k as f32 - (n as f32 - 1.0) / 2.0) * carril;
+        let pos = Pos2::new(area.right(), y);
+        let g = p.layout_no_wrap(nombre.to_string(), fuente.clone(), Color32::from_gray(235));
+        let fondo = Rect::from_min_size(Pos2::new(pos.x - g.size().x - 6.0, y - g.size().y / 2.0 - 1.0), g.size() + Vec2::new(6.0, 2.0));
+        p.rect_filled(fondo, 4, Color32::from_black_alpha(170));
+        p.galley(Pos2::new(fondo.left() + 3.0, fondo.top() + 1.0), g, Color32::from_gray(235));
+    }
+}
+
+/// Lo que se ve mientras se baja e instala Python, el motor de IA o el lector de notas.
+fn panel_instalacion(ui: &mut Ui, inst: &Instalacion) {
+    let titulo = inst.titulo.lock().map(|x| x.clone()).unwrap_or_default();
+    let detalle = inst.detalle.lock().map(|x| x.clone()).unwrap_or_default();
+    let (paso, pasos) = (inst.paso.load(Ordering::Relaxed), inst.pasos.load(Ordering::Relaxed));
+    let (bajado, total) = (inst.bajado.load(Ordering::Relaxed), inst.total.load(Ordering::Relaxed));
+    let (acum, estimado) = (inst.acumulado.load(Ordering::Relaxed), inst.estimado.load(Ordering::Relaxed));
+    let seg = inst.desde.lock().ok().and_then(|d| *d).map(|d| d.elapsed().as_secs_f32()).unwrap_or(0.0);
+    egui::Frame::new().fill(Color32::from_gray(26)).corner_radius(10).inner_margin(10.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            anim_descarga(ui, 44.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&titulo).strong());
+                let mut linea = format!("Paso {paso} de {pasos}");
+                if !detalle.is_empty() {
+                    linea += &format!(" · {detalle}");
+                }
+                ui.label(RichText::new(linea).small().color(DIM));
+            });
+        });
+        ui.add_space(4.0);
+        // el archivo de ahora
+        if total > 0 {
+            barra_avance(ui, Some(bajado as f32 / total as f32), &texto_bajado(bajado, total, 0.0));
+        } else {
+            barra_avance(ui, None, "");
+        }
+        // todo el paso
+        if estimado > 0 {
+            let hecho = acum + bajado;
+            ui.add_space(2.0);
+            let f = (hecho as f32 / estimado as f32).min(1.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 2, Color32::from_gray(45));
+            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * f, r.height())), 2, ACCENT);
+            ui.label(RichText::new(format!("En total: {} (de unos {})", texto_bajado(hecho, 0, seg), texto_bajado(estimado.max(hecho), 0, 0.0))).small().color(DIM));
+        }
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
+}
+
+/// Una descarga a medias, para ver la animación en las pruebas (`--plugins separador` con NN_SEP_INSTALANDO).
+#[cfg(not(target_os = "android"))]
+pub(super) fn instalacion_de_muestra() -> Arc<Instalacion> {
+    let i = Instalacion::default();
+    i.pasos.store(3, Ordering::Relaxed);
+    i.paso_nuevo(2, "Descargando el motor de IA", 300_000_000);
+    i.poner("Descargando el motor de IA", "torch");
+    i.acumulado.store(96_000_000, Ordering::Relaxed);
+    i.bajado.store(41_500_000, Ordering::Relaxed);
+    i.total.store(115_000_000, Ordering::Relaxed);
+    if let Ok(mut d) = i.desde.lock() {
+        *d = Some(Instant::now() - Duration::from_secs(52));
+    }
+    Arc::new(i)
 }

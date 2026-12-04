@@ -186,6 +186,19 @@ impl StudioApp {
                     self.separador.notas.store(if std::env::var("NN_SEP_NOTAS").is_ok() { 1 } else { 2 }, Ordering::Relaxed);
                     self.separador.revisado = true;
                     self.separador_empezar();
+                    // NN_SEP_DESCARGA=1: como si bajara el modelo de IA (para ver la animación)
+                    if std::env::var("NN_SEP_DESCARGA").is_ok() {
+                        if let Some(t) = &self.separador.trabajo {
+                            if let Ok(mut d) = t.descarga.lock() {
+                                *d = Some(("vocals_mel_band_roformer.ckpt".into(), 214_000_000, 913_000_000, std::time::Instant::now() - std::time::Duration::from_secs(40)));
+                            }
+                        }
+                    }
+                }
+                // NN_SEP_INSTALANDO=1: como si bajara el motor de IA (para ver la animación)
+                #[cfg(not(target_os = "android"))]
+                if std::env::var("NN_SEP_INSTALANDO").is_ok() {
+                    self.separador.instalando = Some(super::separador_ui::instalacion_de_muestra());
                 }
                 return;
             }

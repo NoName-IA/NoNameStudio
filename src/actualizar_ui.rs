@@ -151,7 +151,8 @@ impl StudioApp {
             #[cfg(not(target_os = "android"))]
             {
                 actualizar::limpiar();
-                actualizar::accesos_directos();
+                // la carpeta de una versión anterior puede tener el motor de IA: se anota para usarlo
+                actualizar::accesos_directos(|carpetas| super::separador_ui::recordar_motor(&carpetas));
             }
             // primera vez con esta versión: sus novedades
             self.novedades_al_abrir();

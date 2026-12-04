@@ -6,6 +6,19 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.6
+
+### Separador con IA
+- Al bajar el motor de IA ya no dice solo «instalando»: una animación muestra qué se baja, el porcentaje, los MB y la velocidad, paso por paso.
+- La primera vez que se usa un modelo de IA, también se ve su descarga con su porcentaje.
+- Mientras se separa, una animación muestra la canción abriéndose en sus pistas (voz, batería, bajo…).
+- Si la PC ya tiene el motor de una versión anterior, la versión nueva lo usa y no lo vuelve a bajar.
+
+### Actualizaciones
+- Al abrir una versión nueva, el acceso directo viejo del escritorio se borra y queda uno nuevo; los del menú Inicio y la barra de tareas abren la versión nueva.
+- Si la versión anterior estaba instalada, la nueva toma su lugar.
+- Se borran los instaladores y .exe viejos de NoName Studio que quedaron en Descargas y el escritorio.
+
 ## 1.2.5
 
 ### Separador con IA
