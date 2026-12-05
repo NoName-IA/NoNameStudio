@@ -139,6 +139,8 @@ pub(super) struct Settings {
     pub piano_vol: f32,
     /// transposición del piano en semitonos
     pub piano_transp: i32,
+    /// sonido del piano al tocarlo en vivo: 0 = el instrumento del canal; 1… = un piano real (PIANOS_REALES)
+    pub piano_sonido: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -208,6 +210,7 @@ impl Default for Settings {
             piano_esquema: 0,
             piano_vol: 1.0,
             piano_transp: 0,
+            piano_sonido: 0,
         }
     }
 }

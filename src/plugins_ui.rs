@@ -372,6 +372,13 @@ impl StudioApp {
                 self.roll_center = true;
                 return;
             }
+            "piano_sonido" => {
+                self.settings.piano_horizontal = true;
+                self.settings.piano_sonido = 5;
+                self.view = View::Roll;
+                self.vista_prev = View::Roll;
+                return;
+            }
             "efectos13" => {
                 use crate::efectos::TipoEfecto as T;
                 let ch = self.sel_ch;

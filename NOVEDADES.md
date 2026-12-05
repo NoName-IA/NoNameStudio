@@ -6,6 +6,12 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.1
+
+### Piano
+- «Sonido» en la barra del piano: tócalo con un piano de verdad aunque el canal tenga otro instrumento. Hay ocho, grabados de instrumentos reales: piano de cola, piano brillante, piano de bar, piano de cola eléctrico, Rhodes, piano eléctrico FM, clavecín y clavinet.
+- Es solo una opción: por defecto suena el instrumento del canal, como siempre. El piano elegido solo cambia lo que escuchas al tocar; lo que grabas se escribe en el canal y suena con su instrumento.
+
 ## 1.3.0
 
 ### Plugins VST3

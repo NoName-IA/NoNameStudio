@@ -195,6 +195,8 @@ pub enum Cmd {
     /// nota tocada en vivo desde el piano de la app, con su volumen (1 = normal, hasta 2)
     NoteOnVol { ch: u32, m: u8, v: f32, g: f32 },
     NoteOff { ch: u32, m: u8 },
+    /// piano de verdad para tocar en vivo (programa General MIDI de NN Banco), aparte de los canales
+    PianoReal { on: bool, m: u8, v: f32, g: f32, prog: u16 },
     /// Toma de audio procesada para (patrón, canal); None la borra.
     Sample { pat: u32, ch: u32, data: Option<(Arc<Vec<f32>>, f32)> },
     /// Archivo de audio (o variante procesada) disponible para samplers y clips.
@@ -291,6 +293,11 @@ pub struct Engine {
     insts: HashMap<u32, Box<dyn Proc>>,
     /// instrumentos de NN Banco por canal
     bancos: HashMap<u32, crate::banco::Banco>,
+    /// piano para tocar en vivo con su sonido propio (opción «Sonido» del piano)
+    piano: Option<crate::banco::Banco>,
+    piano_ev: Vec<Ev>,
+    piano_prog: u16,
+    piano_g: f32,
     pev: Vec<(u32, u64, Ev)>,
     evbuf: Vec<Ev>,
     clock: u64,
@@ -378,6 +385,10 @@ impl Engine {
             inserts: HashMap::new(),
             insts: HashMap::new(),
             bancos: HashMap::new(),
+            piano: None,
+            piano_ev: Vec::new(),
+            piano_prog: 0,
+            piano_g: 1.0,
             pev: Vec::with_capacity(512),
             evbuf: Vec::with_capacity(256),
             clock: 0,
@@ -569,6 +580,13 @@ impl Engine {
                 for x in self.voices[antes.min(n)..].iter_mut() {
                     x.gain = g;
                 }
+            }
+            Cmd::PianoReal { on, m, v, g, prog } => {
+                if on {
+                    self.piano_prog = prog;
+                    self.piano_g = g;
+                }
+                self.piano_ev.push(Ev { at: 0, on, note: m, vel: v });
             }
             Cmd::NoteOff { ch, m } => {
                 if let Some(ci) = self.proj.channels.iter().position(|c| c.id == ch) {
@@ -1347,6 +1365,7 @@ impl Engine {
             && self.voices.is_empty()
             && self.prev_voice.is_none()
             && self.clicks.is_empty()
+            && self.piano_ev.is_empty()
             && self.insts.is_empty()
             && self.inserts.values().all(|v| v.is_empty())
             && self.proj.master_inserts.is_empty()
@@ -1646,6 +1665,29 @@ impl Engine {
             }
             self.peaks[i] = pk;
             self.prev_g[i] = target;
+        }
+
+        // piano para tocar en vivo (su sonido propio, directo al master)
+        if self.piano.is_some() || !self.piano_ev.is_empty() {
+            if self.piano.is_none() {
+                if crate::banco::lista().is_none() {
+                    crate::banco::cargar_de_fondo();
+                }
+                self.piano = crate::banco::Banco::new(sr, self.piano_prog);
+            }
+            if let Some(b) = self.piano.as_mut() {
+                b.programa(self.piano_prog);
+                self.tl[..frames].fill(0.0);
+                self.tr[..frames].fill(0.0);
+                b.process(&mut self.tl[..frames], &mut self.tr[..frames], &self.piano_ev);
+                let g = self.piano_g;
+                for f in 0..frames {
+                    self.mixl[f] += self.tl[f] * g;
+                    self.mixr[f] += self.tr[f] * g;
+                }
+            }
+            // si el banco todavía se está leyendo, esas notas no suenan
+            self.piano_ev.clear();
         }
 
         // master
