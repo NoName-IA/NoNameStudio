@@ -320,6 +320,8 @@ pub struct Engine {
     mon_r: Vec<f32>,
     /// última nota tocada en cada canal (para el glide del sintetizador)
     ultima_nota: Vec<f32>,
+    /// pads con capas en ronda: cuál toca en el próximo golpe
+    ronda: Vec<usize>,
     /// muestras de precuenta que faltan y muestras ya contadas
     precuenta: u64,
     precuenta_pos: u64,
@@ -403,6 +405,7 @@ impl Engine {
             precuenta: 0,
             precuenta_pos: 0,
             ultima_nota: vec![0.0; MAX_CH],
+            ronda: vec![0; MAX_CH],
         };
         e.sync_strips();
         e
@@ -905,8 +908,35 @@ impl Engine {
                 }
             }
             Inst::Sampler => {
-                if let Some(v) = self.sampler_voice(t.ci, t.m, t.v, t.len, t.delay) {
-                    self.voices.push(v);
+                // capas del pad: el sample principal (None) y las extras, según el modo
+                let sp = &self.proj.channels[t.ci].smp;
+                let elegidas: Vec<Option<usize>> = if sp.capas.is_empty() || sp.slice {
+                    vec![None]
+                } else {
+                    let todas: Vec<(Option<usize>, f32, f32)> =
+                        std::iter::once((None, sp.vel_min, sp.vel_max)).chain(sp.capas.iter().enumerate().map(|(i, c)| (Some(i), c.vel_min, c.vel_max))).collect();
+                    let tecla = t.m.round().clamp(0.0, 127.0) as u8;
+                    match sp.capas_modo {
+                        3 => std::iter::once((None, sp.tecla_min, sp.tecla_max))
+                            .chain(sp.capas.iter().enumerate().map(|(i, c)| (Some(i), c.tecla_min, c.tecla_max)))
+                            .filter(|z| tecla >= z.1 && tecla <= z.2)
+                            .map(|z| z.0)
+                            .collect(),
+                        1 => todas.iter().map(|c| c.0).collect(),
+                        2 => {
+                            let r = self.ronda.get_mut(t.ci).map(|r| {
+                                *r = r.wrapping_add(1);
+                                *r
+                            });
+                            vec![todas[r.unwrap_or(0) % todas.len()].0]
+                        }
+                        _ => todas.iter().filter(|c| t.v >= c.1 - 1e-4 && t.v <= c.2 + 1e-4).map(|c| c.0).collect(),
+                    }
+                };
+                for capa in elegidas {
+                    if let Some(v) = self.sampler_voice(t.ci, t.m, t.v, t.len, t.delay, capa) {
+                        self.voices.push(v);
+                    }
                 }
             }
             Inst::Plugin | Inst::Banco => {
@@ -922,17 +952,24 @@ impl Engine {
         }
     }
 
-    fn sampler_voice(&self, ci: usize, m: f32, vel: f32, len: f32, delay: u32) -> Option<Voice> {
+    /// Voz del sampler: el sample principal (`capa` = None) o una de sus capas.
+    fn sampler_voice(&self, ci: usize, m: f32, vel: f32, len: f32, delay: u32, capa: Option<usize>) -> Option<Voice> {
         let c = &self.proj.channels[ci];
         let sp = &c.smp;
-        if sp.file.is_empty() {
+        // en «zonas por tecla» cada capa se transpone desde su propia raíz
+        let (archivo, capa_g, capa_t) = match capa.and_then(|i| sp.capas.get(i)) {
+            Some(k) if sp.capas_modo == 3 => (&k.file, k.gain, k.tune + sp.root as f32 - k.raiz as f32),
+            Some(k) => (&k.file, k.gain, k.tune),
+            None => (&sp.file, 1.0, 0.0),
+        };
+        if archivo.is_empty() {
             return None;
         }
         let ratio = sp.ratio(self.proj.bpm);
-        let key = proc_key(&sp.file, ratio, sp.pitch, false);
+        let key = proc_key(archivo, ratio, sp.pitch, false);
         let (buf, r) = match self.files.get(&key) {
-            Some(b) => (b.clone(), ratio),
-            None => (self.files.get(&sp.file)?.clone(), 1.0),
+            Some(b) if capa.is_none() => (b.clone(), ratio),
+            _ => (self.files.get(archivo)?.clone(), 1.0),
         };
         let n = buf.frames() as f64;
         let base_rate = buf.sr as f64 / self.sr as f64;
@@ -948,13 +985,13 @@ impl Engine {
         } else {
             let a = (sp.start.clamp(0.0, 1.0) as f64 * n).floor();
             let b = (sp.end.clamp(0.0, 1.0) as f64 * n).max(a + 1.0);
-            (a, b, base_rate * 2f64.powf((m - sp.root as f32 + c.tune) as f64 / 12.0))
+            (a, b, base_rate * 2f64.powf((m - sp.root as f32 + c.tune + capa_t) as f64 / 12.0))
         };
         if hi - lo < 2.0 {
             return None;
         }
         let (pos, rate) = if sp.reverse { (hi - 1.0, -rate) } else { (lo, rate) };
-        let st = SmpState { buf, pos, rate, lo, hi, gain: sp.gain, att: sp.attack, rel: sp.release.max(0.003), fade_in: 0.0, fade_out: 0.0, t0: 0.0, dur: 0.0 };
+        let st = SmpState { buf, pos, rate, lo, hi, gain: sp.gain * capa_g, att: sp.attack, rel: sp.release.max(0.003), fade_in: 0.0, fade_out: 0.0, t0: 0.0, dur: 0.0 };
         let note_len = if sp.oneshot && len < 500.0 { 1e6 } else { len };
         let mut v = Voice::file(ci, Inst::Sampler, delay, vel, st, note_len, 120.0, self.sr);
         v.note = m.round().clamp(0.0, 127.0) as u8;
@@ -1391,6 +1428,8 @@ impl Engine {
             }
         }
         let en_precuenta = self.precuenta > 0;
+        // los efectos al compás (cortes al ritmo) leen en qué paso de la canción empieza este bloque
+        crate::efectos::poner_posicion((self.playing && !en_precuenta && self.pos >= 0.0).then(|| self.song_pos()));
         if self.playing && self.precuenta == 0 {
             // se programa un poco por adelantado para que la humanización pueda adelantar golpes
             let end = self.pos + frames as f64 + LOOKAHEAD;

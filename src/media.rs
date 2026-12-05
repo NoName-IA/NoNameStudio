@@ -259,6 +259,7 @@ pub fn needed_keys(p: &Project) -> Vec<String> {
             if k != c.smp.file {
                 v.push(k);
             }
+            v.extend(c.smp.capas.iter().filter(|x| !x.file.is_empty()).map(|x| x.file.clone()));
         }
     }
     for a in &p.audio_clips {

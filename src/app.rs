@@ -86,6 +86,8 @@ use paleta_ui::Paleta;
 mod roll_partitura;
 #[path = "teclas_inteligentes.rs"]
 mod teclas_inteligentes;
+#[path = "progresiones.rs"]
+mod progresiones;
 use teclas_inteligentes::TeclasInt;
 #[path = "teclado_pc.rs"]
 mod teclado_pc;
@@ -425,6 +427,10 @@ pub struct StudioApp {
     /// pestañas de las vistas: animación y si el último cambio fue con F5…F8
     anim_vistas: AnimVistas,
     teclas_int: TeclasInt,
+    /// generador de progresiones de acordes
+    prog: progresiones::Progresion,
+    /// canales cuyas notas fantasma no se muestran en el piano roll
+    fantasmas_ocultos: std::collections::HashSet<u32>,
     /// tocar el Piano Roll con el teclado de la PC
     teclado_pc: TecladoPc,
     /// zoom de la Playlist y del Piano Roll en el cuadro anterior (para vincularlos)
@@ -717,6 +723,8 @@ impl StudioApp {
             roll_borrando: false,
             anim_vistas: AnimVistas::default(),
             teclas_int: TeclasInt::default(),
+            prog: progresiones::Progresion::default(),
+            fantasmas_ocultos: Default::default(),
             teclado_pc: TecladoPc::default(),
             zoom_prev: (0.0, 0.0),
             zoom_toque: false,
@@ -2454,7 +2462,7 @@ impl StudioApp {
             if c.inst == Inst::Banco {
                 self.banco_boton(ui, id);
             }
-            if c.inst == Inst::Plugin && ui.button("Plugin").on_hover_text("Elegir y abrir el instrumento CLAP").clicked() {
+            if c.inst == Inst::Plugin && ui.button("Plugin").on_hover_text("Elegir y abrir el instrumento (CLAP o VST3)").clicked() {
                 self.alternar_win(Win::Inserts(id));
             }
             if c.inst == Inst::Audio {
@@ -2692,6 +2700,14 @@ impl StudioApp {
                                 self.open_win(Win::Teclas);
                             }
                         }
+                        let pg = self.wins.contains(&Win::Progresiones);
+                        if ui.add(egui::Button::selectable(pg, "Generador de progresiones").min_size(Vec2::new(w, 36.0))).clicked() {
+                            if pg {
+                                self.wins.retain(|x| *x != Win::Progresiones);
+                            } else {
+                                self.open_win(Win::Progresiones);
+                            }
+                        }
                         self.roll_barra(ui);
                     });
                 });
@@ -2819,7 +2835,7 @@ impl StudioApp {
                 }
                 // notas fantasma de otros canales
                 for (oid, ns) in &pat.notes {
-                    if *oid == ch {
+                    if *oid == ch || self.fantasmas_ocultos.contains(oid) {
                         continue;
                     }
                     for n in ns.iter().filter(|n| n.m >= LOW && n.m <= HIGH) {
@@ -3421,7 +3437,7 @@ barras", FontId::proportional(9.0), Color32::from_gray(90));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let n = c.inserts.len();
-                    if ui.add(egui::Button::selectable(n > 0, RichText::new(if n > 0 { format!("FX {n}") } else { "FX".into() }).size(10.5)).min_size(Vec2::new(40.0, 18.0))).on_hover_text("Plugins CLAP del canal").clicked() {
+                    if ui.add(egui::Button::selectable(n > 0, RichText::new(if n > 0 { format!("FX {n}") } else { "FX".into() }).size(10.5)).min_size(Vec2::new(40.0, 18.0))).on_hover_text("Plugins del canal (CLAP y VST3)").clicked() {
                         open_fx = true;
                     }
                     let has_auto = self.p.autos.iter().any(|a| a.target.channel() == Some(id));
@@ -3763,6 +3779,7 @@ impl eframe::App for StudioApp {
         self.files_poll();
         self.teclas_int_paso(&ctx);
         self.teclado_pc_paso(&ctx);
+        self.progresion_paso(&ctx);
         self.zoom_sync();
         self.instrumento_sync();
         self.auto_vivo_paso();

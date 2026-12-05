@@ -99,7 +99,7 @@ fn factory(lib: &Lib) -> Option<*const clap_plugin_factory> {
     }
 }
 
-/// Carpetas estándar de plugins CLAP en Windows.
+/// Carpetas estándar de plugins CLAP y VST3 en Windows.
 pub fn default_dirs() -> Vec<PathBuf> {
     let mut v = vec![];
     for var in ["COMMONPROGRAMFILES", "CommonProgramFiles"] {
@@ -110,6 +110,7 @@ pub fn default_dirs() -> Vec<PathBuf> {
     if let Ok(p) = std::env::var("LOCALAPPDATA") {
         v.push(PathBuf::from(p).join("Programs").join("Common").join("CLAP"));
     }
+    v.extend(crate::vst3_host::carpetas());
     v.sort();
     v.dedup();
     v
@@ -131,7 +132,7 @@ fn find_clap(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
 }
 
 /// Busca plugins CLAP en las carpetas dadas.
-pub fn scan(dirs: &[PathBuf]) -> (Vec<PluginInfo>, Vec<String>) {
+fn scan_clap(dirs: &[PathBuf]) -> (Vec<PluginInfo>, Vec<String>) {
     let mut files = vec![];
     for d in dirs {
         find_clap(d, &mut files, 0);
@@ -168,6 +169,102 @@ pub fn scan(dirs: &[PathBuf]) -> (Vec<PluginInfo>, Vec<String>) {
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     (out, errs)
+}
+
+/// Busca plugins CLAP y VST3 en las carpetas dadas.
+pub fn scan(dirs: &[PathBuf]) -> (Vec<PluginInfo>, Vec<String>) {
+    let (mut out, mut errs) = scan_clap(dirs);
+    let (v, e) = crate::vst3_host::scan(dirs);
+    // si un plugin viene en los dos formatos, se queda el CLAP
+    for x in v {
+        if !out.iter().any(|c| c.name.eq_ignore_ascii_case(&x.name) && c.vendor.eq_ignore_ascii_case(&x.vendor)) {
+            out.push(x);
+        }
+    }
+    errs.extend(e);
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    (out, errs)
+}
+
+/// ¿La ruta es de un plugin VST3?
+pub fn es_vst3(path: &str) -> bool {
+    path.to_lowercase().ends_with(".vst3")
+}
+
+// ---------------------------------------------------------------- instancia de cualquier formato
+
+enum Formato {
+    Clap(Arc<ClapShared>),
+    Vst3(Arc<crate::vst3_host::Vst3Shared>),
+}
+
+/// Un plugin abierto (CLAP o VST3). Se comparte entre la interfaz y el hilo de audio.
+pub struct Shared {
+    pub name: String,
+    pub uid: u32,
+    pub params: Vec<ParamInfo>,
+    f: Formato,
+}
+
+/// Crea, inicia y activa una instancia. Debe llamarse desde el hilo que la va a manejar.
+pub fn instantiate(path: &str, id: &str, uid: u32, sr: f64, state: &str) -> Result<Arc<Shared>, String> {
+    if es_vst3(path) {
+        let v = crate::vst3_host::instantiate(path, id, uid, sr, state)?;
+        return Ok(Arc::new(Shared { name: v.name.clone(), uid, params: v.params.clone(), f: Formato::Vst3(v) }));
+    }
+    let c = instantiate_clap(path, id, uid, sr, state)?;
+    Ok(Arc::new(Shared { name: c.name.clone(), uid, params: c.params.clone(), f: Formato::Clap(c) }))
+}
+
+impl Shared {
+    pub fn save_state(&self) -> String {
+        match &self.f {
+            Formato::Clap(c) => c.save_state(),
+            Formato::Vst3(v) => v.save_state(),
+        }
+    }
+    pub fn load_state(&self, s: &str) -> bool {
+        match &self.f {
+            Formato::Clap(c) => c.load_state(s),
+            Formato::Vst3(v) => v.load_state(s),
+        }
+    }
+    pub fn make_proc(&self) -> Box<dyn Proc> {
+        match &self.f {
+            Formato::Clap(c) => c.make_proc(),
+            Formato::Vst3(v) => v.make_proc(),
+        }
+    }
+    pub fn poll(&self) {
+        match &self.f {
+            Formato::Clap(c) => c.poll(),
+            Formato::Vst3(v) => v.poll(),
+        }
+    }
+    pub fn gui_open(&self) -> bool {
+        match &self.f {
+            Formato::Clap(c) => c.gui_open(),
+            Formato::Vst3(v) => v.gui_open(),
+        }
+    }
+    pub fn has_gui(&self) -> bool {
+        match &self.f {
+            Formato::Clap(c) => c.has_gui(),
+            Formato::Vst3(v) => v.has_gui(),
+        }
+    }
+    pub fn open_gui(&self, title: &str) -> Result<(), String> {
+        match &self.f {
+            Formato::Clap(c) => c.open_gui(title),
+            Formato::Vst3(v) => v.open_gui(title),
+        }
+    }
+    pub fn close_gui(&self) {
+        match &self.f {
+            Formato::Clap(c) => c.close_gui(),
+            Formato::Vst3(v) => v.close_gui(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- funciones del anfitrión
@@ -238,7 +335,7 @@ static HOST_STATE: clap_host_state = clap_host_state { mark_dirty: Some(s_dirty)
 // ---------------------------------------------------------------- instancia
 
 /// Una instancia de plugin. Se comparte entre la interfaz (estado, ventana) y el hilo de audio.
-pub struct Shared {
+pub struct ClapShared {
     _lib: Arc<Lib>,
     plugin: *const clap_plugin,
     _host: Box<clap_host>,
@@ -253,10 +350,10 @@ pub struct Shared {
     out_main: usize,
     gui: Mutex<Option<usize>>,
 }
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
+unsafe impl Send for ClapShared {}
+unsafe impl Sync for ClapShared {}
 
-impl Drop for Shared {
+impl Drop for ClapShared {
     fn drop(&mut self) {
         self.close_gui();
         unsafe {
@@ -294,7 +391,7 @@ unsafe extern "C" fn is_read(s: *const clap_istream, buf: *mut c_void, size: u64
 }
 
 /// Crea, inicia y activa una instancia. Debe llamarse desde el hilo que la va a manejar.
-pub fn instantiate(path: &str, id: &str, uid: u32, sr: f64, state: &str) -> Result<Arc<Shared>, String> {
+fn instantiate_clap(path: &str, id: &str, uid: u32, sr: f64, state: &str) -> Result<Arc<ClapShared>, String> {
     let lib = load_lib(path)?;
     let fac = factory(&lib).ok_or("El plugin no tiene fábrica")?;
     let strings = vec![CString::new("NoName Studio").unwrap(), CString::new("NoName").unwrap(), CString::new("").unwrap(), CString::new(env!("CARGO_PKG_VERSION")).unwrap()];
@@ -363,7 +460,7 @@ pub fn instantiate(path: &str, id: &str, uid: u32, sr: f64, state: &str) -> Resu
                 }
             }
         }
-        let sh = Shared { _lib: lib, plugin, _host: host, hd, _strings: strings, name, uid, params, in_ports, out_ports, in_main, out_main, gui: Mutex::new(None) };
+        let sh = ClapShared { _lib: lib, plugin, _host: host, hd, _strings: strings, name, uid, params, in_ports, out_ports, in_main, out_main, gui: Mutex::new(None) };
         if !state.is_empty() {
             sh.load_state(state);
         }
@@ -374,7 +471,7 @@ pub fn instantiate(path: &str, id: &str, uid: u32, sr: f64, state: &str) -> Resu
     }
 }
 
-impl Shared {
+impl ClapShared {
     pub fn save_state(&self) -> String {
         unsafe {
             let Some(st) = ext::<clap_plugin_state>(self.plugin, CLAP_EXT_STATE) else { return String::new() };
@@ -552,7 +649,7 @@ unsafe extern "C" fn oe_push(_l: *const clap_output_events, _e: *const clap_even
 }
 
 pub struct ClapProc {
-    sh: Arc<Shared>,
+    sh: Arc<ClapShared>,
     started: bool,
     ibufs: Vec<Vec<f32>>,
     iptrs: Vec<*mut f32>,
@@ -714,7 +811,7 @@ impl Proc for ClapProc {
 
 // ---------------------------------------------------------------- ventana Win32
 
-mod win {
+pub(crate) mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;

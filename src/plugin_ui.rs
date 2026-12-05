@@ -1,4 +1,4 @@
-//! Plugins CLAP en la interfaz: rack de efectos por canal y master, instrumentos externos,
+//! Plugins CLAP y VST3 en la interfaz: rack de efectos por canal y master, instrumentos externos,
 //! ventanas de los plugins y automatización de sus parámetros.
 use super::*;
 
@@ -67,9 +67,9 @@ impl StudioApp {
             dirs.extend(self.settings.plugin_dirs.iter().map(PathBuf::from));
             let (list, errs) = host::scan(&dirs);
             self.msg = if list.is_empty() {
-                format!("No se encontraron plugins CLAP en {}. Instala alguno (por ejemplo Surge XT) o agrega su carpeta en Ajustes.", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "))
+                format!("No se encontraron plugins CLAP ni VST3 en {}. Instala alguno (por ejemplo Surge XT) o agrega su carpeta en Ajustes.", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "))
             } else {
-                format!("{} plugins CLAP encontrados{}.", list.len(), if errs.is_empty() { String::new() } else { format!(" ({} archivos no se pudieron abrir)", errs.len()) })
+                format!("{} plugins encontrados (CLAP y VST3){}.", list.len(), if errs.is_empty() { String::new() } else { format!(" ({} archivos no se pudieron abrir)", errs.len()) })
             };
             self.plug.list = list;
             self.plug.scanned = true;
@@ -231,7 +231,7 @@ impl StudioApp {
         #[cfg(not(windows))]
         {
             let _ = ch;
-            ui.label("Los plugins CLAP están disponibles en la versión de Windows.");
+            ui.label("Los plugins CLAP y VST3 están disponibles en la versión de Windows.");
         }
         #[cfg(windows)]
         {
@@ -269,7 +269,7 @@ impl StudioApp {
                 ui.menu_button("Elegir instrumento…", |ui| desplazable(ui, |ui| {
                     let list: Vec<PluginInfo> = self.plug.list.iter().filter(|p| p.instrument).cloned().collect();
                     if list.is_empty() {
-                        ui.label("No hay instrumentos CLAP. Usa «Buscar plugins».");
+                        ui.label("No hay instrumentos CLAP ni VST3. Usa «Buscar plugins».");
                     }
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         for p in list {
@@ -321,7 +321,7 @@ impl StudioApp {
                 ui.menu_button("+ Agregar efecto", |ui| desplazable(ui, |ui| {
                     let list: Vec<PluginInfo> = self.plug.list.iter().filter(|p| !p.instrument).cloned().collect();
                     if list.is_empty() {
-                        ui.label("No hay efectos CLAP. Usa «Buscar plugins».");
+                        ui.label("No hay efectos CLAP ni VST3. Usa «Buscar plugins».");
                     }
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         for p in list {
@@ -337,20 +337,20 @@ impl StudioApp {
                 if ui.button("Buscar plugins").clicked() {
                     self.rescan_plugins();
                 }
-                if ui.button("Agregar carpeta…").on_hover_text("Una carpeta con plugins .clap (se buscan también en sus subcarpetas)").clicked() {
-                    if let Some(d) = rfd::FileDialog::new().set_title("Carpeta con plugins CLAP").pick_folder() {
+                if ui.button("Agregar carpeta…").on_hover_text("Una carpeta con plugins .clap o .vst3 (se buscan también en sus subcarpetas)").clicked() {
+                    if let Some(d) = rfd::FileDialog::new().set_title("Carpeta con plugins CLAP o VST3").pick_folder() {
                         self.agregar_carpeta_plugins(d);
                     }
                 }
-                if ui.button("Agregar plugin (.clap)…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().set_title("Plugin CLAP").add_filter("Plugin CLAP", &["clap"]).pick_file() {
+                if ui.button("Agregar plugin (.clap o .vst3)…").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().set_title("Plugin CLAP o VST3").add_filter("Plugin CLAP o VST3", &["clap", "vst3"]).pick_file() {
                         if let Some(d) = f.parent() {
                             self.agregar_carpeta_plugins(d.to_path_buf());
                         }
                     }
                 }
             });
-            ui.label(RichText::new(format!("{} plugins CLAP disponibles. Carpetas: Common Files\\CLAP y las de Ajustes.", self.plug.list.len())).small().color(DIM));
+            ui.label(RichText::new(format!("{} plugins disponibles. Carpetas: Common Files\\CLAP, Common Files\\VST3 y las de Ajustes.", self.plug.list.len())).small().color(DIM));
             if changed {
                 self.snap();
                 if ch == 0 {

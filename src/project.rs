@@ -1373,10 +1373,52 @@ pub struct SampleP {
     pub pitch: f32,
     /// tempo original del loop (0 = no ajustar); con valor, se estira al tempo del proyecto
     pub bpm: f32,
+    /// capas: más sonidos en el mismo pad (por fuerza del golpe, todos juntos o en ronda)
+    #[serde(default)]
+    pub capas: Vec<CapaP>,
+    /// 0 = según la fuerza del golpe, 1 = todas juntas, 2 = en ronda (uno distinto cada golpe)
+    #[serde(default)]
+    pub capas_modo: u8,
+    /// fuerza del golpe en que suena el sample principal (modo «según la fuerza»)
+    #[serde(default)]
+    pub vel_min: f32,
+    #[serde(default = "uno")]
+    pub vel_max: f32,
+    /// teclas en que suena el sample principal (modo «zonas por tecla»)
+    #[serde(default)]
+    pub tecla_min: u8,
+    #[serde(default = "tecla_tope")]
+    pub tecla_max: u8,
 }
+
+fn tecla_tope() -> u8 {
+    127
+}
+fn do4() -> u8 {
+    60
+}
+
+/// Una capa extra de un pad: otro sonido con su rango de fuerza, volumen y afinación.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CapaP {
+    pub file: String,
+    pub vel_min: f32,
+    pub vel_max: f32,
+    pub gain: f32,
+    /// semitonos
+    pub tune: f32,
+    /// modo «zonas por tecla»: nota en que suena sin transponer y teclas que cubre
+    #[serde(default = "do4")]
+    pub raiz: u8,
+    #[serde(default)]
+    pub tecla_min: u8,
+    #[serde(default = "tecla_tope")]
+    pub tecla_max: u8,
+}
+
 impl Default for SampleP {
     fn default() -> Self {
-        SampleP { file: String::new(), root: 60, start: 0.0, end: 1.0, reverse: false, attack: 0.0, release: 0.05, oneshot: true, gain: 1.0, slice: false, slices: vec![], stretch: 1.0, pitch: 0.0, bpm: 0.0 }
+        SampleP { file: String::new(), root: 60, start: 0.0, end: 1.0, reverse: false, attack: 0.0, release: 0.05, oneshot: true, gain: 1.0, slice: false, slices: vec![], stretch: 1.0, pitch: 0.0, bpm: 0.0, capas: vec![], capas_modo: 0, vel_min: 0.0, vel_max: 1.0, tecla_min: 0, tecla_max: 127 }
     }
 }
 impl SampleP {

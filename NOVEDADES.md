@@ -6,6 +6,29 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.0
+
+### Plugins VST3
+- Ahora se cargan plugins VST3 además de CLAP: instrumentos y efectos, con su ventana, sus parámetros (y automatización) y su estado guardado en el proyecto. Se buscan en Common Files\VST3 y en las carpetas de Ajustes. Si un plugin viene en los dos formatos, se usa el CLAP.
+
+### Efectos nuevos
+- Vocoder: voz de robot. Tu voz le da forma a un sintetizador que toca la nota que elijas, con 8 a 32 bandas, formante y aire.
+- Reverb por convolución: salas simuladas (cuarto, estudio, placa, sala de conciertos, cueva y catedral) con tamaño, brillo y pre-retardo.
+- Cortes al ritmo: corta, repite, frena o da vuelta el sonido al compás de la canción. Diez patrones: bombeo, puertas, tartamudeo, repetir, medio tiempo, frenada, reversa y acelerón.
+- Granular: rompe el sonido en granitos y los vuelve a sembrar, con tamaño, densidad, dispersión y tono.
+- Transientes: más o menos golpe al inicio de cada sonido y más o menos cola.
+
+### Generador de progresiones
+- Ventana nueva en las herramientas del Piano Roll: hasta 8 acordes de la escala (tríada, séptima, sus2, sus4 o add9), cada uno de ½ a 4 compases.
+- «Tirar el dado» arma una progresión que suena bien; «Sacar del patrón» encuentra los acordes de lo que ya tocaste; y hay 14 progresiones conocidas.
+- Nueve estilos para tocarla (bloque, golpes, arpegios, pop, balada, dembow, charleston), línea de bajo opcional y conducción de voces. Escúchala antes de escribirla en el patrón.
+
+### Pads y sampler
+- Capas en el NN Sampler: hasta 8 sonidos en el mismo pad, según la fuerza del golpe, todos juntos, en ronda (uno distinto cada golpe) o por zonas de teclas, para armar un instrumento con varias muestras.
+
+### Piano Roll
+- «Notas fantasma…»: eliges de qué canales se ven las notas de fondo.
+
 ## 1.2.12
 
 ### Piano

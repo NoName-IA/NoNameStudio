@@ -22,6 +22,8 @@ pub mod media;
 pub mod midi;
 #[cfg(windows)]
 pub mod plugin_host;
+#[cfg(windows)]
+pub mod vst3_host;
 pub mod templates;
 pub mod ruido;
 pub mod project;

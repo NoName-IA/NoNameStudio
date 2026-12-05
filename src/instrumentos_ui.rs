@@ -83,7 +83,7 @@ fn detalle(s: Sonido) -> &'static str {
         Sonido::Estudio(Inst::Vocal) => "Graba tu voz",
         Sonido::Estudio(Inst::Sampler) => "Tu propio sonido",
         Sonido::Estudio(Inst::Audio) => "Grabar o importar audio",
-        Sonido::Estudio(Inst::Plugin) => "Plugin CLAP",
+        Sonido::Estudio(Inst::Plugin) => "Plugin CLAP o VST3",
         Sonido::Estudio(_) => "Sintetizado",
         Sonido::Banco(KIT) => "Batería completa",
         Sonido::Banco(_) => "NN Banco",

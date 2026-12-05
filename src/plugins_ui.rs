@@ -41,6 +41,8 @@ pub(super) enum Win {
     Novedades,
     /// autor, licencia y créditos
     AcercaDe,
+    /// generador de progresiones de acordes
+    Progresiones,
 }
 
 pub(super) struct TakeView {
@@ -350,6 +352,50 @@ impl StudioApp {
             }
             "teclas_int" => {
                 self.open_win(Win::Teclas);
+                return;
+            }
+            "progresiones" => {
+                self.open_win(Win::Progresiones);
+                return;
+            }
+            "prog_prueba" => {
+                // un canal melódico del patrón actual: dado, balada con bajo en corcheas, escribir y ver
+                if let Some(c) = self.p.channels.iter().find(|c| !c.inst.is_drum() && c.inst != crate::project::Inst::Audio) {
+                    self.sel_ch = c.id;
+                }
+                self.prog.estilo = 6;
+                self.prog.bajo = 2;
+                self.progresion_dado();
+                self.progresion_escribir();
+                self.view = View::Roll;
+                self.vista_prev = View::Roll;
+                self.roll_center = true;
+                return;
+            }
+            "efectos13" => {
+                use crate::efectos::TipoEfecto as T;
+                let ch = self.sel_ch;
+                if let Some(c) = self.p.channel_mut(ch) {
+                    c.efectos = [T::Vocoder, T::Convolucion, T::Ritmo, T::Granular, T::Transientes].iter().map(|t| t.por_defecto()).collect();
+                }
+                self.send();
+                self.open_win(Win::Efectos(ch));
+                return;
+            }
+            "capas" => {
+                let ch = self.sel_ch;
+                if let Some(c) = self.p.channel_mut(ch) {
+                    c.inst = crate::project::Inst::Sampler;
+                    c.smp.capas_modo = 3;
+                    c.smp.tecla_min = 0;
+                    c.smp.tecla_max = 59;
+                    c.smp.capas = vec![
+                        crate::project::CapaP { file: c.smp.file.clone(), vel_min: 0.0, vel_max: 1.0, gain: 1.0, tune: 0.0, raiz: 72, tecla_min: 60, tecla_max: 79 },
+                        crate::project::CapaP { file: String::new(), vel_min: 0.0, vel_max: 1.0, gain: 0.8, tune: 0.0, raiz: 84, tecla_min: 80, tecla_max: 127 },
+                    ];
+                }
+                self.send();
+                self.open_win(Win::Sampler(ch));
                 return;
             }
             // pruebas de las herramientas sobre el último clip de audio
@@ -698,6 +744,7 @@ impl StudioApp {
             Win::MidiMap => "Mapeos MIDI".into(),
             Win::AutoMix => "AutoMix".into(),
             Win::Teclas => "Teclas inteligentes".into(),
+            Win::Progresiones => "Generador de progresiones".into(),
             Win::Paleta => "Paleta: loops que combinan".into(),
             Win::Separador => "Separar y recrear una canción".into(),
             Win::Actualizar => "Actualizar NoName Studio".into(),
@@ -786,6 +833,7 @@ impl StudioApp {
                     Win::MidiMap => self.midimap_window(ui),
                     Win::AutoMix => self.automix_window(ui),
                     Win::Teclas => self.teclas_window(ui),
+                    Win::Progresiones => self.progresiones_window(ui),
                     Win::Paleta => self.paleta_window(ui),
                     Win::Separador => self.separador_window(ui),
                     Win::Actualizar => self.actualizar_window(ui),

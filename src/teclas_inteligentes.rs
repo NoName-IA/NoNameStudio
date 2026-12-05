@@ -48,7 +48,7 @@ impl Default for TeclasInt {
 }
 
 /// Escala de 7 notas para los acordes: la del proyecto si tiene 7; si no, la mayor o la menor natural.
-fn escala7(p: &Project) -> Vec<i32> {
+pub(super) fn escala7(p: &Project) -> Vec<i32> {
     let s = SCALES[(p.scale as usize).min(SCALES.len() - 1)].1;
     let notas: Vec<i32> = (0..12).filter(|&i| s[i as usize]).collect();
     if notas.len() == 7 {
@@ -83,7 +83,7 @@ fn acorde(p: &Project, g: usize, septima: bool, base: i32, disposicion: u8) -> V
 }
 
 /// Nombre del acorde del grado `g` («Am», «G7», «Bdim»…).
-fn nombre_acorde(p: &Project, g: usize, septima: bool) -> String {
+pub(super) fn nombre_acorde(p: &Project, g: usize, septima: bool) -> String {
     let e = escala7(p);
     let iv = |k: usize| (e[(g + k) % 7] - e[g]).rem_euclid(12);
     let (tercera, quinta, sept) = (iv(2), iv(4), iv(6));

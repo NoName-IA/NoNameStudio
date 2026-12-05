@@ -14,7 +14,7 @@ pub(super) struct Settings {
     pub latency_ms: f32,
     /// minutos entre versiones guardadas automáticamente
     pub version_min: u32,
-    /// carpetas extra con plugins CLAP
+    /// carpetas extra con plugins CLAP y VST3
     pub plugin_dirs: Vec<String>,
     /// carpetas favoritas del navegador
     pub fav_dirs: Vec<String>,
@@ -3520,6 +3520,11 @@ impl StudioApp {
                 }
             });
         }
+        if !sp.slice {
+            let (s2, c2) = self.sampler_capas(ui, id, &mut sp);
+            started |= s2;
+            changed |= c2;
+        }
         if started {
             self.snap();
         }
@@ -3529,6 +3534,142 @@ impl StudioApp {
             }
             self.send();
         }
+    }
+
+    /// Capas del pad (como un FPC): más sonidos en el mismo canal, por fuerza del golpe, todos
+    /// juntos o en ronda. Devuelve (empezó un cambio, cambió algo).
+    fn sampler_capas(&mut self, ui: &mut Ui, id: u32, sp: &mut SampleP) -> (bool, bool) {
+        let (mut started, mut changed) = (false, false);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("CAPAS").small().color(DIM)).on_hover_text("Más sonidos en el mismo pad: uno suave y uno fuerte, dos que suenan juntos, o varios que se turnan para que no suene a máquina");
+            for (k, (n, ayuda)) in [
+                ("Según la fuerza", "Cada capa suena en su rango de fuerza del golpe"),
+                ("Todas juntas", "Todas las capas suenan a la vez (sonido más gordo)"),
+                ("En ronda", "Cada golpe toca la capa siguiente: suena más humano"),
+                ("Zonas por tecla", "Cada capa cubre un rango de teclas desde su propia nota: un instrumento con varias muestras"),
+            ].iter().enumerate() {
+                if ui.add(egui::Button::selectable(sp.capas_modo == k as u8, *n)).on_hover_text(*ayuda).clicked() && sp.capas_modo != k as u8 {
+                    started = true;
+                    changed = true;
+                    sp.capas_modo = k as u8;
+                }
+            }
+        });
+        let rango = |ui: &mut Ui, a: &mut f32, b: &mut f32| -> (bool, bool) {
+            let r1 = ui.add(egui::DragValue::new(a).range(0.0..=1.0).speed(0.01).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+            ui.label("a");
+            let r2 = ui.add(egui::DragValue::new(b).range(0.0..=1.0).speed(0.01).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+            if *a > *b {
+                std::mem::swap(a, b);
+            }
+            (r1.drag_started() || r2.drag_started(), r1.changed() || r2.changed())
+        };
+        // raíz (opcional) y rango de teclas, con nombres de nota
+        let teclas = |ui: &mut Ui, raiz: Option<&mut u8>, a: &mut u8, b: &mut u8| -> (bool, bool) {
+            let nota = |v: f64, _: std::ops::RangeInclusive<usize>| nname(v.round() as u8);
+            let mut r = vec![];
+            if let Some(raiz) = raiz {
+                ui.label("Raíz");
+                r.push(ui.add(egui::DragValue::new(raiz).range(0..=127).speed(0.2).custom_formatter(nota)));
+            }
+            ui.label("Teclas");
+            r.push(ui.add(egui::DragValue::new(a).range(0..=127).speed(0.2).custom_formatter(nota)));
+            ui.label("a");
+            r.push(ui.add(egui::DragValue::new(b).range(0..=127).speed(0.2).custom_formatter(nota)));
+            if *a > *b {
+                std::mem::swap(a, b);
+            }
+            (r.iter().any(|x| x.drag_started()), r.iter().any(|x| x.changed()))
+        };
+        let mut quitar = None;
+        let mut cargar: Option<Option<usize>> = None;
+        egui::Grid::new(("capas", id)).num_columns(5).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label(RichText::new("Principal").strong());
+            ui.label(RichText::new(if sp.file.is_empty() { "—".to_string() } else { sp.file.chars().take(24).collect() }).color(DIM));
+            if sp.capas_modo == 0 && !sp.capas.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("Fuerza");
+                    let (s, c) = rango(ui, &mut sp.vel_min, &mut sp.vel_max);
+                    started |= s;
+                    changed |= c;
+                });
+            } else if sp.capas_modo == 3 {
+                ui.horizontal(|ui| {
+                    let (s, c) = teclas(ui, None, &mut sp.tecla_min, &mut sp.tecla_max);
+                    started |= s;
+                    changed |= c;
+                });
+            } else {
+                ui.label("");
+            }
+            ui.label("");
+            ui.label("");
+            ui.end_row();
+            for (i, c) in sp.capas.iter_mut().enumerate() {
+                ui.label(format!("Capa {}", i + 2));
+                if ui.button(if c.file.is_empty() { "Cargar…".to_string() } else { c.file.chars().take(24).collect() }).on_hover_text("Elegir el sonido de esta capa").clicked() {
+                    cargar = Some(Some(i));
+                }
+                ui.horizontal(|ui| {
+                    if sp.capas_modo == 0 {
+                        ui.label("Fuerza");
+                        let (s, ch) = rango(ui, &mut c.vel_min, &mut c.vel_max);
+                        started |= s;
+                        changed |= ch;
+                    } else if sp.capas_modo == 3 {
+                        let (s, ch) = teclas(ui, Some(&mut c.raiz), &mut c.tecla_min, &mut c.tecla_max);
+                        started |= s;
+                        changed |= ch;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::DragValue::new(&mut c.gain).range(0.0..=2.0).speed(0.01).custom_formatter(|v, _| format!("vol {:.0} %", v * 100.0)));
+                    let r2 = ui.add(egui::DragValue::new(&mut c.tune).range(-24.0..=24.0).speed(0.1).custom_formatter(|v, _| format!("{v:+.1} st")));
+                    started |= r.drag_started() || r2.drag_started();
+                    changed |= r.changed() || r2.changed();
+                });
+                if ui.small_button("Quitar").clicked() {
+                    quitar = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = quitar {
+            started = true;
+            changed = true;
+            sp.capas.remove(i);
+        }
+        if sp.capas.len() < 7 && ui.button("+ Agregar capa").on_hover_text("Otro sonido en este mismo pad").clicked() {
+            cargar = Some(None);
+        }
+        if let Some(cual) = cargar {
+            if let Some(path) = self.pick_audio() {
+                match media::import_file(&self.plat.data_dir, &path) {
+                    Ok(n) => {
+                        if self.load_now(&n).is_some() {
+                            started = true;
+                            changed = true;
+                            match cual {
+                                Some(i) => sp.capas[i].file = n,
+                                None => {
+                                    // la capa nueva toma la mitad fuerte; el principal queda con la suave
+                                    if sp.capas.is_empty() && sp.capas_modo == 0 {
+                                        sp.vel_min = 0.0;
+                                        sp.vel_max = 0.65;
+                                    }
+                                    sp.capas.push(crate::project::CapaP { file: n, vel_min: 0.65, vel_max: 1.0, gain: 1.0, tune: 0.0, raiz: sp.root, tecla_min: 0, tecla_max: 127 });
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => self.msg = e,
+                }
+            } else if self.plat.mobile {
+                self.msg = "En el teléfono, arrastra el archivo desde el navegador al rack y después súmalo como capa en la PC.".into();
+            }
+        }
+        (started, changed)
     }
 
     fn slices_to_pattern(&mut self, id: u32, sp: &SampleP, secs: f32) {
@@ -4099,7 +4240,28 @@ impl StudioApp {
                 self.send();
             }
             ui.separator();
+            ui.menu_button("Notas fantasma…", |ui| {
+                ui.label(RichText::new("Notas de otros canales que se ven de fondo").small().color(DIM));
+                let otros: Vec<(u32, String)> = self.p.channels.iter().filter(|c| c.id != ch && self.cur_pat().notes.get(&c.id).is_some_and(|n| !n.is_empty())).map(|c| (c.id, c.name.clone())).collect();
+                if otros.is_empty() {
+                    ui.label("Ningún otro canal tiene notas en este patrón.");
+                }
+                for (id, nombre) in otros {
+                    let mut ver = !self.fantasmas_ocultos.contains(&id);
+                    if ui.checkbox(&mut ver, nombre).changed() {
+                        if ver {
+                            self.fantasmas_ocultos.remove(&id);
+                        } else {
+                            self.fantasmas_ocultos.insert(id);
+                        }
+                    }
+                }
+            });
             ui.label(RichText::new("PROGRESIÓN DE ACORDES (un acorde por compás)").small().color(DIM));
+            if ui.button(RichText::new("Generador de progresiones…").strong()).on_hover_text("Dado, estilos, bajo, conducción de voces y escuchar antes de escribir").clicked() {
+                ui.close();
+                self.open_win(Win::Progresiones);
+            }
             for (name, degs) in templates::PROGRESSIONS {
                 if ui.button(name).clicked() {
                     ui.close();
@@ -4684,8 +4846,8 @@ impl StudioApp {
                     _ => {
                         #[cfg(windows)]
                         {
-                            titulo(ui, "Plugins CLAP");
-                            nota(ui, "Se buscan en Archivos de programa > Common Files > CLAP y en estas carpetas:");
+                            titulo(ui, "Plugins CLAP y VST3");
+                            nota(ui, "Se buscan en Archivos de programa > Common Files > CLAP y VST3, y en estas carpetas:");
                             let mut rm = None;
                             for (i, d) in self.settings.plugin_dirs.iter().enumerate() {
                                 ui.horizontal(|ui| {

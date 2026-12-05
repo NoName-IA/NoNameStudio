@@ -3,6 +3,8 @@
 //! Cada efecto tiene 4 perillas (0…1) y una mezcla (seco/procesado).
 //! Los amplificadores, pedales, reverbs extra y los de una perilla están en `extra.rs`.
 mod extra;
+mod nuevos;
+pub use nuevos::poner_posicion;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
@@ -43,6 +45,12 @@ pub enum TipoEfecto {
     Nivelador,
     Sucio,
     Eco,
+    // ---- 1.3: vocoder, convolución, cortes al ritmo, granular y transientes
+    Vocoder,
+    Convolucion,
+    Ritmo,
+    Granular,
+    Transientes,
 }
 
 /// Un efecto de la cadena de un canal (o del master).
@@ -55,7 +63,7 @@ pub struct EfectoP {
 }
 
 impl TipoEfecto {
-    pub const TODOS: [TipoEfecto; 34] = [
+    pub const TODOS: [TipoEfecto; 39] = [
         TipoEfecto::Grave,
         TipoEfecto::Brillo,
         TipoEfecto::Pegada,
@@ -74,8 +82,10 @@ impl TipoEfecto {
         TipoEfecto::AutoWah,
         TipoEfecto::DeEsser,
         TipoEfecto::Doblador,
+        TipoEfecto::Vocoder,
         TipoEfecto::Shimmer,
         TipoEfecto::Resorte,
+        TipoEfecto::Convolucion,
         TipoEfecto::AutoPan,
         TipoEfecto::Chorus,
         TipoEfecto::Flanger,
@@ -88,8 +98,11 @@ impl TipoEfecto {
         TipoEfecto::TapeDelay,
         TipoEfecto::TranceDelay,
         TipoEfecto::Multibanda,
+        TipoEfecto::Transientes,
         TipoEfecto::Spreader,
         TipoEfecto::Pitcher,
+        TipoEfecto::Ritmo,
+        TipoEfecto::Granular,
     ];
     pub fn nombre(self) -> &'static str {
         match self {
@@ -106,6 +119,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => "Compresor multibanda",
             TipoEfecto::Spreader => "Spreader (estéreo)",
             TipoEfecto::Pitcher => "Pitcher (tono)",
+            t if t.es_nuevo() => t.nombre_nuevo(),
             t => t.nombre_extra(),
         }
     }
@@ -116,6 +130,7 @@ impl TipoEfecto {
             TipoEfecto::Bitcrusher | TipoEfecto::Waveshaper => "Distorsión",
             TipoEfecto::Gate | TipoEfecto::Multibanda => "Dinámica",
             TipoEfecto::Spreader | TipoEfecto::Pitcher => "Estéreo y tono",
+            t if t.es_nuevo() => t.categoria_nueva(),
             t => t.categoria_extra(),
         }
     }
@@ -134,6 +149,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => "Comprime graves, medios y agudos por separado",
             TipoEfecto::Spreader => "Ensancha el estéreo (y deja los graves al centro)",
             TipoEfecto::Pitcher => "Cambia el tono sin cambiar la velocidad",
+            t if t.es_nuevo() => t.ayuda_nueva(),
             t => t.ayuda_extra(),
         }
     }
@@ -153,6 +169,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => ["Graves", "Medios", "Agudos", "Intensidad"],
             TipoEfecto::Spreader => ["Ancho", "Separación", "Graves al centro", "Salida"],
             TipoEfecto::Pitcher => ["Semitonos", "Ajuste fino", "Suavidad", "Salida"],
+            t if t.es_nuevo() => t.perillas_nuevas(),
             t => t.perillas_extra(),
         }
     }
@@ -172,6 +189,7 @@ impl TipoEfecto {
             TipoEfecto::Multibanda => ([0.5, 0.5, 0.5, 0.4], 1.0),
             TipoEfecto::Spreader => ([0.7, 0.3, 1.0, 0.5], 1.0),
             TipoEfecto::Pitcher => ([0.5, 0.5, 0.5, 0.5], 1.0),
+            t if t.es_nuevo() => t.defecto_nuevo(),
             t => t.defecto_extra(),
         };
         EfectoP { tipo: self, on: true, p, mezcla }
@@ -198,6 +216,7 @@ impl TipoEfecto {
             (TipoEfecto::Pitcher, 0) => format!("{:+} st", semitonos(v)),
             (TipoEfecto::Pitcher, 1) => format!("{:+.0} ¢", (v - 0.5) * 100.0),
             (_, 3) if matches!(self, TipoEfecto::Waveshaper | TipoEfecto::Spreader | TipoEfecto::Pitcher) => format!("{:+.1} dB", (v - 0.5) * 24.0),
+            (t, k) if t.es_nuevo() => t.valor_nuevo(k, v),
             (t, k) if t.es_extra() => t.valor_extra(k, v),
             _ => format!("{:.0} %", v * 100.0),
         }
@@ -283,6 +302,8 @@ pub struct Proceso {
     lpb: [f32; 2],
     /// estado de los efectos agregados después (filtros, reverb, envolventes)
     ex: Box<extra::Extra>,
+    /// estado de los efectos de la 1.3
+    nv: Option<nuevos::Nuevo>,
 }
 
 impl Proceso {
@@ -316,6 +337,7 @@ impl Proceso {
             benv: [0.0; 3],
             lpb: [0.0; 2],
             ex: Box::new(extra::Extra::new(tipo, sr)),
+            nv: nuevos::Nuevo::new(tipo, sr),
         }
     }
 
@@ -596,6 +618,7 @@ impl Proceso {
                     r[i] = r[i] * (1.0 - mezcla) + wr * salida * mezcla;
                 }
             }
+            t if t.es_nuevo() => self.procesar_nuevo(l, r, e, pasos_s),
             _ => self.procesar_extra(l, r, e, pasos_s),
         }
         // protección: nada de valores inválidos que rompan el audio
@@ -624,6 +647,9 @@ impl Proceso {
                 | TipoEfecto::Sala
                 | TipoEfecto::Eco
                 | TipoEfecto::Doblador
+                | TipoEfecto::Convolucion
+                | TipoEfecto::Granular
+                | TipoEfecto::Ritmo
         )
     }
 }
