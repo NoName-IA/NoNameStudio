@@ -1095,7 +1095,7 @@ impl StudioApp {
         let notas_ia = recrear && self.separador.instrumentos && self.separador.usar_notas && self.separador.notas.load(Ordering::Relaxed) == 1;
         // la letra se pide aunque todavía se esté revisando si está instalado: el hilo espera la respuesta
         // (antes, separar apenas abierta la ventana salía sin letra y sin avisar)
-        let letra = (self.separador.sacar_letra && self.separador.letra.load(Ordering::Relaxed) != 2).then(|| (IDIOMAS_LETRA[self.separador.idioma_letra as usize % IDIOMAS_LETRA.len()].0, self.separador.letra.clone()));
+        let letra = (self.separador.sacar_letra && self.separador.letra.load(Ordering::Relaxed) != 2).then(|| ("auto", self.separador.letra.clone()));
         let tx = self.file_tx.clone();
         let ctx = self.ctx.clone();
         let (tx2, ctx2) = (tx.clone(), ctx.clone());
@@ -1137,7 +1137,7 @@ impl StudioApp {
             };
             // del segundo del archivo de la voz al segundo de la canción en la Playlist
             let corrido = c.off - c.start as f32 * self.p.step_secs() as f32;
-            let idioma = IDIOMAS_LETRA[self.separador.idioma_letra as usize % IDIOMAS_LETRA.len()].0;
+            let idioma = "auto";
             let t = Trabajo { progreso: Arc::new(AtomicU32::new(0)), etapa: Arc::new(Mutex::new("Leyendo la voz…".into())), cancelar: Arc::new(AtomicBool::new(false)), inicio: Instant::now(), descarga: Arc::new(Mutex::new(None)) };
             let hilo = Trabajo { progreso: t.progreso.clone(), etapa: t.etapa.clone(), cancelar: t.cancelar.clone(), inicio: t.inicio, descarga: t.descarga.clone() };
             self.separador.trabajo = Some(t);
@@ -1455,73 +1455,105 @@ impl StudioApp {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }
-        // ---- canción
-        ui.label(RichText::new("CANCIÓN").small().color(DIM));
-        let nombre = if let Some(a) = &self.separador.archivo {
-            a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        let ancho = ui.available_width();
+        let gap = 6.0;
+        let alto_tarjeta = if movil { 56.0 } else { 50.0 };
+        // ---- 1. la canción
+        paso(ui, 1, "Elige la canción");
+        let (nombre, elegida) = if let Some(a) = &self.separador.archivo {
+            (a.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), true)
         } else if let Some(c) = self.separador.clip.and_then(|id| self.p.audio_clip(id)) {
-            format!("Clip: {}", c.file())
+            (c.file().trim_end_matches(".wav").trim_end_matches(".mp3").to_string(), true)
         } else {
-            "Ninguna elegida".into()
+            (String::new(), false)
         };
-        ui.label(RichText::new(nombre).strong());
-        ui.horizontal_wrapped(|ui| {
-            #[cfg(not(target_os = "android"))]
-            if ui.add(egui::Button::new("Elegir archivo…").min_size(Vec2::new(0.0, alto))).clicked() {
-                if let Some(p) = self.pick_audio() {
-                    self.separador.duracion = media::decode(&p).ok().map(|b| b.secs());
-                    self.separador.archivo = Some(p);
-                    self.separador.clip = None;
-                }
+        let dur = self.separador.duracion.map(|d| format!("{}:{:02}", d as u32 / 60, d as u32 % 60)).unwrap_or_default();
+        let (titulo, sub) = if elegida {
+            (nombre, if dur.is_empty() { "Toca para cambiarla".to_string() } else { format!("{dur} · toca para cambiarla") })
+        } else if cfg!(target_os = "android") {
+            ("Ninguna elegida".to_string(), "Elige un clip de la Playlist aquí abajo".to_string())
+        } else {
+            ("Toca para elegir una canción".to_string(), "MP3, WAV, FLAC, OGG o M4A".to_string())
+        };
+        let r = tarjeta(ui, Vec2::new(ancho, alto_tarjeta + 4.0), elegida, true, &titulo, &sub);
+        #[cfg(not(target_os = "android"))]
+        if r.clicked() {
+            if let Some(p) = self.pick_audio() {
+                self.separador.duracion = media::decode(&p).ok().map(|b| b.secs());
+                self.separador.archivo = Some(p);
+                self.separador.clip = None;
             }
-            let clips: Vec<(u32, String)> = self.p.audio_clips.iter().map(|c| (c.id, c.file().to_string())).collect();
-            if !clips.is_empty() {
-                egui::ComboBox::from_id_salt("sep_clip").width(170.0).selected_text("…o un clip de la Playlist").show_ui(ui, |ui| {
-                    for (id, f) in clips {
-                        if ui.selectable_label(self.separador.clip == Some(id), f.clone()).clicked() {
-                            self.separador.clip = Some(id);
-                            self.separador.archivo = None;
-                            self.separador.duracion = self.wave_peaks.get(&f).map(|w| w.1);
-                        }
+        }
+        #[cfg(target_os = "android")]
+        let _ = r;
+        let clips: Vec<(u32, String)> = self.p.audio_clips.iter().map(|c| (c.id, c.file().to_string())).collect();
+        if !clips.is_empty() {
+            ui.add_space(2.0);
+            egui::ComboBox::from_id_salt("sep_clip").width(ancho - 8.0).selected_text("…o usa un audio que ya está en la Playlist").show_ui(ui, |ui| {
+                for (id, f) in clips {
+                    if ui.selectable_label(self.separador.clip == Some(id), f.clone()).clicked() {
+                        self.separador.clip = Some(id);
+                        self.separador.archivo = None;
+                        self.separador.duracion = self.wave_peaks.get(&f).map(|w| w.1);
                     }
-                });
-            }
-        });
-        ui.add_space(6.0);
-        // ---- calidad
-        ui.label(RichText::new("MOTOR").small().color(DIM));
-        let ia = self.separador.ia.load(Ordering::Relaxed);
-        // veces la duración de la canción que tarda cada motor en esta PC (medido con un procesador
-        // sin tarjeta de video)
-        const VECES: [f32; 4] = [9.8, 5.3, 1.7, 0.05];
-        let opciones: [(&str, &str); 4] = [
-            ("Máxima", "Voz con Mel-Band RoFormer y los instrumentos con Demucs afinado (htdemucs_ft): lo más limpio, pero lo más lento"),
-            ("Alta", "Voz con Mel-Band RoFormer y los instrumentos con Demucs: casi igual de limpia y tarda la mitad"),
-            ("Rápida", ""),
-            ("Clásica", "Sin inteligencia artificial: al instante, pero con más mezcla entre pistas"),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            // solo tres motores: Máxima, Alta y Clásica
-            for (i, (n, a)) in opciones.iter().enumerate().filter(|(i, _)| *i != 2) {
-                let disponible = i == 3 || (ia == 1 && !movil);
-                let r = ui.add_enabled(disponible, egui::Button::selectable(self.separador.calidad == i as u8, *n).min_size(Vec2::new(0.0, alto))).on_hover_text(*a);
-                if r.clicked() {
-                    self.separador.calidad = i as u8;
                 }
-            }
-        });
+            });
+        }
+        ui.add_space(10.0);
+        // ---- 2. en cuántas pistas
+        paso(ui, 2, "¿En cuántas pistas la separo?");
         if self.separador.calidad == 2 {
             self.separador.calidad = 1;
         }
+        let ia = self.separador.ia.load(Ordering::Relaxed);
         // sin IA (no instalada): Clásica; mientras se revisa, se deja lo elegido
         if self.separador.calidad < 3 && ia >= 2 {
             self.separador.calidad = 3;
         }
-        if let Some(d) = self.separador.duracion {
-            let min = (d * VECES[self.separador.calidad as usize] / 60.0).ceil().max(1.0);
-            let txt = if self.separador.calidad == 3 { "Tarda unos segundos.".to_string() } else { format!("Para esta canción ({}:{:02}): unos {min:.0} minutos.", d as u32 / 60, d as u32 % 60) };
-            ui.label(RichText::new(txt).small().color(DIM));
+        let w3 = (ancho - gap * 2.0) / 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (n, t, d, ayuda) in [
+                (2u8, "2 pistas", "Voz e instrumental", "Para karaoke o para quedarte solo con la voz"),
+                (4, "4 pistas", "Voz, batería, bajo y otros", "Lo más usado"),
+                (6, "6 pistas", "+ guitarra y piano", "Solo con calidad Máxima o Alta; la guitarra y el piano son las menos limpias"),
+            ] {
+                let ok = n != 6 || self.separador.calidad < 3;
+                if tarjeta(ui, Vec2::new(w3, alto_tarjeta), self.separador.pistas == n, ok, t, d).on_hover_text(ayuda).clicked() {
+                    self.separador.pistas = n;
+                }
+            }
+        });
+        if self.separador.pistas == 6 && self.separador.calidad == 3 {
+            self.separador.pistas = 4;
         }
+        ui.add_space(10.0);
+        // ---- 3. calidad
+        paso(ui, 3, "Calidad");
+        // veces la duración de la canción que tarda cada motor en esta PC (medido con un procesador
+        // sin tarjeta de video)
+        const VECES: [f32; 4] = [9.8, 5.3, 1.7, 0.05];
+        let duracion = self.separador.duracion;
+        let tiempo = move |c: usize| -> String {
+            match duracion {
+                _ if c == 3 => "Al instante".into(),
+                Some(d) => format!("Unos {:.0} min", (d * VECES[c] / 60.0).ceil().max(1.0)),
+                None => if c == 0 { "Lo más lento".into() } else { "La mitad de tiempo".into() },
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (c, t, ayuda) in [
+                (0usize, "Máxima", "Con IA: lo más limpio, pero lo más lento"),
+                (1, "Alta", "Con IA: casi igual de limpia y tarda la mitad"),
+                (3, "Rápida", "Sin IA: al instante, pero se cuela un poco de cada pista en las otras"),
+            ] {
+                let ok = c == 3 || (ia == 1 && !movil);
+                if tarjeta(ui, Vec2::new(w3, alto_tarjeta), self.separador.calidad as usize == c, ok, t, &tiempo(c)).on_hover_text(ayuda).clicked() {
+                    self.separador.calidad = c as u8;
+                }
+            }
+        });
         #[cfg(not(target_os = "android"))]
         match ia {
             0 => {
@@ -1530,10 +1562,10 @@ impl StudioApp {
             }
             1 => {}
             _ => {
-                let txt = if ia == 3 { "La separación con IA necesita el motor de IA: la app lo baja sola de Internet (solo una vez)." } else { "Falta bajar el motor de IA (solo una vez)." };
                 if self.separador.instalando.is_none() {
-                    ui.label(RichText::new(txt).small().color(ACCENT2));
-                    let boton = if ia == 3 { "Descargar el motor de IA (unos 390 MB)" } else { "Descargar el motor de IA (unos 370 MB)" };
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Máxima y Alta usan inteligencia artificial: hace falta bajarla una sola vez.").small().color(ACCENT2));
+                    let boton = if ia == 3 { "Descargar la IA (unos 390 MB)" } else { "Descargar la IA (unos 370 MB)" };
                     if ui.add(egui::Button::new(boton).min_size(Vec2::new(0.0, alto))).on_hover_text(if ia == 3 { PYTHON_PORTATIL } else { "" }).clicked() {
                         self.separador_instalar(0);
                     }
@@ -1553,61 +1585,37 @@ impl StudioApp {
                 }
             }
         }
-        ui.add_space(6.0);
-        ui.label(RichText::new("PISTAS").small().color(DIM));
-        ui.horizontal_wrapped(|ui| {
-            for (n, txt, ayuda) in [(2u8, "2: voz e instrumental", "Para karaoke o un a capela"), (4, "4: voz, batería, bajo y otros", "Lo más usado"), (6, "6: + guitarra y piano", "Solo con IA; la guitarra y el piano son las menos limpias")] {
-                let ok = n != 6 || self.separador.calidad < 3;
-                if ui.add_enabled(ok, egui::Button::selectable(self.separador.pistas == n, txt).min_size(Vec2::new(0.0, alto))).on_hover_text(ayuda).clicked() {
-                    self.separador.pistas = n;
-                }
-            }
-        });
-        if self.separador.pistas == 6 && self.separador.calidad == 3 {
-            self.separador.pistas = 4;
-        }
-        ui.add_space(6.0);
-        ui.checkbox(&mut self.separador.recrear, "Recrear la canción en el proyecto").on_hover_text("Toma el tempo exacto y la tonalidad de la canción y deja cada pista alineada al compás");
-        ui.add_enabled_ui(self.separador.recrear, |ui| {
-            ui.checkbox(&mut self.separador.instrumentos, "Tocarla también con los instrumentos del estudio").on_hover_text("Arma un patrón «Recreación»: la batería y el bajo con sus mismos sonidos sacados de la canción, y cada pista con el instrumento de NN Banco que más se parece, todo editable");
-            #[cfg(not(target_os = "android"))]
-            ui.add_enabled_ui(self.separador.instrumentos, |ui| match self.separador.notas.load(Ordering::Relaxed) {
-                1 => {
-                    ui.checkbox(&mut self.separador.usar_notas, "Leer las notas reales con IA (Basic Pitch)").on_hover_text("Lee las notas de cada pista (también acordes y varias notas a la vez) en vez de adivinar los acordes. Tarda unos segundos más.");
-                }
-                0 => {}
-                _ => {
-                    ui.label(RichText::new("Para leer las notas reales de cada pista hace falta Basic Pitch (lector de notas con IA).").small().color(DIM));
-                    if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Descargar el lector de notas (unos 60 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
-                        self.separador_instalar(1);
+        ui.add_space(10.0);
+        // ---- 4. extras
+        paso(ui, 4, "Además (opcional)");
+        opcion_extra(ui, &mut self.separador.recrear, "Armar el proyecto con la canción", "Pone el tempo y el tono de la canción y deja cada pista alineada al compás.");
+        if self.separador.recrear {
+            ui.indent("sep_recrear", |ui| {
+                opcion_extra(ui, &mut self.separador.instrumentos, "Tocarla también con los instrumentos del estudio", "Un patrón «Recreación» con sonidos parecidos, todo editable.");
+                #[cfg(not(target_os = "android"))]
+                if self.separador.instrumentos {
+                    match self.separador.notas.load(Ordering::Relaxed) {
+                        1 => opcion_extra(ui, &mut self.separador.usar_notas, "Leer las notas reales con IA", "Más fiel a la canción (también acordes). Tarda unos segundos más."),
+                        0 => {}
+                        _ => {
+                            ui.label(RichText::new("Para leer las notas reales de cada pista falta una descarga (una sola vez).").small().color(DIM));
+                            if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Descargar el lector de notas (unos 60 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
+                                self.separador_instalar(1);
+                            }
+                        }
                     }
                 }
             });
-        });
-        // ---- letra
+        }
+        // ---- letra (el idioma siempre se adivina)
         #[cfg(not(target_os = "android"))]
         match self.separador.letra.load(Ordering::Relaxed) {
             1 => {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.separador.sacar_letra, "Sacar la letra de tu canción").on_hover_text("La letra queda en el panel Letras; con «Karaoke» se va iluminando mientras suena.");
-                    ui.add_enabled_ui(self.separador.sacar_letra, |ui| {
-                        let i = self.separador.idioma_letra as usize % IDIOMAS_LETRA.len();
-                        egui::ComboBox::from_id_salt("sep_idioma")
-                            .width(100.0)
-                            .selected_text(IDIOMAS_LETRA[i].1)
-                            .show_ui(ui, |ui| {
-                                for (k, (_, n)) in IDIOMAS_LETRA.iter().enumerate() {
-                                    ui.selectable_value(&mut self.separador.idioma_letra, k as u8, *n);
-                                }
-                            })
-                            .response
-                            .on_hover_text("Idioma en que se canta. «Adivinar» escucha varias partes de la canción; si sale en otro idioma, elígelo aquí.");
-                    });
-                });
+                opcion_extra(ui, &mut self.separador.sacar_letra, "Sacar la letra", "Queda en el panel Letras y se ilumina como karaoke mientras suena.");
                 // volver a sacar solo la letra de una canción ya separada (sin separar de nuevo)
                 if let Some((id, nombre)) = self.clip_de_voz() {
                     if ui
-                        .add(egui::Button::new(format!("Volver a sacar solo la letra (de «{nombre}»)")).min_size(Vec2::new(0.0, alto)))
+                        .add(egui::Button::new(format!("Sacar solo la letra de «{nombre}»")).min_size(Vec2::new(0.0, alto)))
                         .on_hover_text("Usa la voz que ya está en la Playlist: no separa la canción otra vez")
                         .clicked()
                     {
@@ -1617,17 +1625,39 @@ impl StudioApp {
             }
             0 => {}
             _ => {
-                ui.label(RichText::new("Para sacar la letra de tu canción falta una descarga (solo una vez).").small().color(DIM));
+                ui.label(RichText::new("Para sacar la letra de la canción falta una descarga (una sola vez).").small().color(DIM));
                 if self.separador.instalando.is_none() && self.separador.ia.load(Ordering::Relaxed) != 3 && ui.add(egui::Button::new("Descargar (unos 90 MB)").min_size(Vec2::new(0.0, alto))).clicked() {
                     self.separador_instalar(2);
                 }
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(12.0);
+        // ---- botón final, con lo que va a pasar
         let hay = self.separador.archivo.is_some() || self.separador.clip.is_some();
-        if ui.add_enabled(hay, egui::Button::new(RichText::new("Separar").strong()).min_size(Vec2::new(ui.available_width(), alto + 6.0))).clicked() {
+        let boton = egui::Button::new(RichText::new("Separar").strong().size(15.0).color(if hay { Color32::from_gray(15) } else { DIM }))
+            .fill(if hay { ACCENT } else { Color32::from_gray(38) })
+            .min_size(Vec2::new(ancho, alto + 10.0));
+        if ui.add_enabled(hay, boton).clicked() {
             self.separador_empezar();
         }
+        let resumen = if hay {
+            let cal = match self.separador.calidad {
+                0 => "calidad Máxima",
+                1 => "calidad Alta",
+                _ => "calidad Rápida",
+            };
+            let mut t = format!("{} pistas · {cal} · {}", self.separador.pistas, tiempo(self.separador.calidad as usize).to_lowercase());
+            if self.separador.recrear {
+                t.push_str(" · arma el proyecto");
+            }
+            if self.separador.sacar_letra && self.separador.letra.load(Ordering::Relaxed) == 1 && !cfg!(target_os = "android") {
+                t.push_str(" · con la letra");
+            }
+            t
+        } else {
+            "Primero elige la canción (paso 1).".to_string()
+        };
+        ui.vertical_centered(|ui| ui.label(RichText::new(resumen).small().color(DIM)));
         // ---- después de separar
         if let Some(r) = self.separador.resumen.clone() {
             ui.add_space(8.0);
@@ -1826,6 +1856,56 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
         }
     }
     Ok(Separado { cancion, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string(), letra: letra_out, letra_error, fallo })
+}
+
+// ============================ partes de la ventana ============================
+
+/// Encabezado de un paso: el número en un círculo y el título.
+fn paso(ui: &mut Ui, n: u8, titulo: &str) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 10.0, Color32::from_gray(225));
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, n.to_string(), egui::FontId::proportional(11.5), Color32::from_gray(20));
+        ui.label(RichText::new(titulo).strong().size(14.0).color(Color32::WHITE));
+    });
+    ui.add_space(2.0);
+}
+
+/// Tarjeta que se elige con un toque: título y una línea de detalle. La elegida se ve clara.
+fn tarjeta(ui: &mut Ui, tam: Vec2, elegida: bool, activa: bool, titulo: &str, detalle: &str) -> egui::Response {
+    let sentido = if activa { egui::Sense::click() } else { egui::Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(tam, sentido);
+    let encima = activa && resp.hovered();
+    let (fondo, borde) = match (elegida, encima) {
+        (true, _) => (Color32::from_gray(52), egui::Stroke::new(1.5, Color32::from_gray(235))),
+        (false, true) => (Color32::from_gray(40), egui::Stroke::new(1.0, Color32::from_gray(90))),
+        (false, false) => (Color32::from_gray(32), egui::Stroke::new(1.0, Color32::from_gray(52))),
+    };
+    let p = ui.painter_at(r.expand(1.0));
+    p.rect(r, 9, fondo, borde, egui::StrokeKind::Inside);
+    let tinte = if activa { 1.0 } else { 0.4 };
+    let ancho_texto = r.width() - 16.0;
+    let g1 = p.layout(titulo.to_string(), egui::FontId::proportional(13.5), Color32::WHITE.gamma_multiply(tinte), ancho_texto);
+    let g2 = p.layout(detalle.to_string(), egui::FontId::proportional(11.0), Color32::from_gray(if elegida { 200 } else { 150 }).gamma_multiply(tinte), ancho_texto);
+    let alto = g1.size().y + 2.0 + g2.size().y;
+    let y = r.center().y - alto / 2.0;
+    p.galley(Pos2::new(r.left() + 8.0, y), g1.clone(), Color32::WHITE);
+    p.galley(Pos2::new(r.left() + 8.0, y + g1.size().y + 2.0), g2, Color32::from_gray(150));
+    if activa {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Casilla con una explicación corta debajo, en gris.
+fn opcion_extra(ui: &mut Ui, valor: &mut bool, titulo: &str, detalle: &str) {
+    ui.checkbox(valor, RichText::new(titulo).strong());
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        ui.label(RichText::new(detalle).small().color(DIM));
+    });
+    ui.add_space(2.0);
 }
 
 // ============================ animaciones ============================

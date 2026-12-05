@@ -3420,7 +3420,7 @@ impl StudioApp {
             p.text(rect.center(), Align2::CENTER_CENTER, if sp.file.is_empty() {
                     "Carga un sample o arrástralo desde el navegador"
                 } else if crate::compartir::falta(&self.plat.data_dir, &sp.file) {
-                    "Falta este audio en este equipo: ábrelo con un proyecto compartido con su audio"
+                    "Falta este audio en este equipo: en el otro equipo usa Exportar › «Proyecto completo (.nns)»"
                 } else {
                     "cargando…"
                 }, FontId::proportional(12.0), DIM);

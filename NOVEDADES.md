@@ -6,6 +6,23 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.9
+
+### Separar y recrear una canción
+- La ventana ahora va por pasos: 1) elige la canción, 2) en cuántas pistas, 3) la calidad y 4) lo que quieras además. Cada opción es una tarjeta que se elige con un toque y dice para qué sirve.
+- Cada calidad muestra cuánto tarda con tu canción («unos 6 min», «al instante»), y debajo del botón «Separar» se resume lo que va a pasar.
+- La letra siempre adivina el idioma sola: ya no hay que elegirlo.
+
+## 1.3.8
+
+### Acerca de
+- «Acerca de NoName Studio» más limpio: sin la lista de tecnologías ni el enlace al repositorio, y con «Hecho por y para amantes de la música».
+
+## 1.3.7
+
+### Exportar
+- El proyecto con todo su audio ahora está donde se exporta la canción: botón «Exportar» › «Proyecto completo (.nns)». Es una sola opción (ya no está en el menú Archivo): se abre con doble clic, en la PC o en el teléfono, y suena igual.
+
 ## 1.3.6
 
 ### Proyectos
@@ -21,7 +38,7 @@ APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instal
 ### Piano
 - Casilla «Sonidos de piano» en la barra del piano. Apagada (como viene), el piano suena con el instrumento de la pista: lo que tocas es lo que se va a escuchar. Prendida, suena con el piano que elijas al lado.
 - Si grabas MIDI con la casilla prendida, la pista pasa sola a sonar con ese piano (con la sala, si es el Gran concierto), así lo grabado suena igual que lo que tocaste. Se deshace con Ctrl+Z.
-- Shift + Espacio prende y apaga «Mantener» mientras tocas en el Piano Roll (en el resto de la app sigue siendo «Detener»). Se puede cambiar en Ajustes → Atajos.
+- Shift + Espacio prende y apaga «Mantener» mientras tocas en el Piano Roll (en el resto de la app sigue siendo «Detener»). Se puede cambiar en Ajustes › Atajos.
 
 ### NN Wave
 - Ventana ordenada: los presets van en una lista desplegable (antes una fila larga que se salía de la pantalla), las cajas van en dos filas del mismo alto, las perillas ya no se pisan y tienen nombres claros (Ataque, Caída, Sost., Final; «Fuerza» en el filtro).

@@ -1,4 +1,4 @@
-//! Ventana «Acerca de NoName Studio»: logo, versión, autor, licencia y créditos.
+//! Ventana «Acerca de NoName Studio»: logo, versión, autor y licencia.
 //! Se abre tocando el logo de la barra de arriba o desde Archivo > «Acerca de NoName Studio».
 use super::*;
 
@@ -31,17 +31,11 @@ impl StudioApp {
             egui::CollapsingHeader::new("Ver la licencia completa").id_salt("acerca_licencia").show(ui, |ui| {
                 ui.label(RichText::new(LICENCIA).monospace().size(11.0).color(Color32::from_gray(200)));
             });
-            ui.add_space(8.0);
-            ui.label(RichText::new("Hecho con").strong().color(ACCENT2));
-            ui.label(
-                RichText::new(
-                    "Rust · egui · cpal · symphonia · midir · CLAP · rustysynth · banco de sonidos GeneralUser GS (S. Christian Collins) · DeepFilterNet · audio-separator, Demucs y Mel-Band RoFormer · Basic Pitch",
-                )
-                .size(12.5)
-                .color(Color32::from_gray(200)),
-            );
-            ui.add_space(8.0);
-            ui.hyperlink_to("github.com/NoName-IA/NoNameStudio", "https://github.com/NoName-IA/NoNameStudio");
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Hecho por y para amantes de la música.").italics().size(14.0).color(Color32::from_gray(210)));
+            });
+            ui.add_space(4.0);
         });
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

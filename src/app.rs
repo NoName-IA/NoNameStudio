@@ -414,7 +414,7 @@ pub struct StudioApp {
     /// editor Retune abierto (y clip que se está analizando)
     retune: Option<Retune>,
     retune_cargando: Option<u32>,
-    /// «Compartir proyecto (con audio)» en curso: resultado, audios hechos y total
+    /// «Proyecto completo» (Exportar) en curso: resultado, audios hechos y total
     compartiendo: Option<(mpsc::Receiver<String>, Arc<AtomicU32>, usize)>,
     /// proyecto abierto que trae audio: se pone cuando el audio ya está en su lugar
     abriendo: Option<(mpsc::Receiver<Result<usize, String>>, Project, PathBuf)>,
@@ -1252,15 +1252,15 @@ impl StudioApp {
         let texto = match crate::project::a_archivo(&self.p) {
             Ok(s) => s,
             Err(e) => {
-                self.msg = format!("No se pudo compartir: {e}");
+                self.msg = format!("No se pudo exportar el proyecto: {e}");
                 return;
             }
         };
         let reunido = crate::compartir::reunir(&self.p, &self.plat.data_dir);
-        let nombre = format!("{} (con audio).nns", export::safe_name(&self.p.name));
+        let nombre = format!("{} (completo).nns", export::safe_name(&self.p.name));
         #[cfg(not(target_os = "android"))]
         let path = rfd::FileDialog::new()
-            .set_title("Compartir proyecto con su audio")
+            .set_title("Exportar el proyecto completo")
             .add_filter("Proyecto NoName Studio", &["nns"])
             .set_directory(&self.plat.export_dir)
             .set_file_name(nombre)
@@ -1281,14 +1281,14 @@ impl StudioApp {
             let msg = match r {
                 Ok(bytes) => {
                     let aviso = if reunido.faltan.is_empty() { String::new() } else { format!(" Ojo: faltan {} audio(s) que tampoco están en este equipo.", reunido.faltan.len()) };
-                    format!("Proyecto con su audio guardado ({total} audio(s), {:.0} MB): {}.{aviso}", bytes as f64 / 1048576.0, path.display())
+                    format!("Proyecto completo guardado ({total} audio(s), {:.0} MB): {}.{aviso}", bytes as f64 / 1048576.0, path.display())
                 }
-                Err(e) => format!("No se pudo compartir: {e}"),
+                Err(e) => format!("No se pudo exportar el proyecto: {e}"),
             };
             let _ = tx.send(msg);
         });
         self.compartiendo = Some((rx, hechos, total));
-        self.msg = format!("Preparando el proyecto con su audio (0 de {total})…");
+        self.msg = format!("Preparando el proyecto completo (0 de {total} audios)…");
     }
     /// Avance de «compartir» y de «abrir un proyecto con audio» (los dos van en segundo plano).
     fn compartir_paso(&mut self, ctx: &egui::Context) {
@@ -1299,7 +1299,7 @@ impl StudioApp {
                     self.compartiendo = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.msg = format!("Preparando el proyecto con su audio ({} de {total})…", hechos.load(Ordering::Relaxed));
+                    self.msg = format!("Preparando el proyecto completo ({} de {total} audios)…", hechos.load(Ordering::Relaxed));
                     ctx.request_repaint_after(Duration::from_millis(150));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.compartiendo = None,
@@ -1382,7 +1382,7 @@ impl StudioApp {
         self.msg = match traidos {
             Some(Err(e)) => format!("Proyecto «{}» abierto, pero no se pudo sacar su audio: {e}", self.p.name),
             _ if !faltan.is_empty() => format!(
-                "Proyecto «{}» abierto, pero faltan {} audio(s) (por ejemplo «{}»). Si viene de otro equipo, allá usa Archivo → «Compartir proyecto (con audio)» y manda ese archivo.",
+                "Proyecto «{}» abierto, pero faltan {} audio(s) (por ejemplo «{}»). Si viene de otro equipo, allá usa Exportar › «Proyecto completo (.nns)» y manda ese archivo.",
                 self.p.name,
                 faltan.len(),
                 faltan[0]
@@ -1967,14 +1967,6 @@ impl StudioApp {
                 ui.close();
                 self.guardar(true);
             }
-            if ui
-                .button("Compartir proyecto (con audio)…")
-                .on_hover_text("Guarda un .nns que lleva adentro todo su audio (pistas separadas, samples y grabaciones), para abrirlo en otro equipo o en el teléfono. Pesa más que el proyecto normal.")
-                .clicked()
-            {
-                ui.close();
-                self.compartir_proyecto();
-            }
             if ui.button("Acerca de NoName Studio").clicked() {
                 ui.close();
                 self.open_win(Win::AcercaDe);
@@ -2120,6 +2112,16 @@ impl StudioApp {
         if opcion(ui, "Patrón actual en MIDI", "Solo las notas, para usarlas en otro programa.") {
             ui.close();
             self.export_midi();
+        }
+        ui.add_space(2.0);
+        ui.label(RichText::new("GUARDAR EL PROYECTO").small().color(DIM));
+        if opcion(
+            ui,
+            "Proyecto completo (.nns)",
+            "El proyecto con todo su audio adentro. Se abre con doble clic, en la PC o en el teléfono, y suena igual.",
+        ) {
+            ui.close();
+            self.compartir_proyecto();
         }
         ui.separator();
         if opcion(ui, "Masterizar antes de exportar…", "Deja la canción al volumen de las plataformas.") {
