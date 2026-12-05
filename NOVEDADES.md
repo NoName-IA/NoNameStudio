@@ -6,6 +6,13 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.10
+
+### Letra de la canción
+- Al separar con «Sacar la letra», la letra ya no se pierde si una pista no se puede guardar (por ejemplo, con el disco lleno) o si la IA se cierra a mitad: la voz que ya salió se usa igual y te avisa qué faltó.
+- Ya no se cortan las últimas líneas de una letra larga.
+- La letra entra con una animación: las líneas aparecen una tras otra, subiendo. Si el panel Letras está cerrado, el botón «Letras» brilla hasta que lo abras, y ahí se anima.
+
 ## 1.2.9
 
 ### Separar y recrear

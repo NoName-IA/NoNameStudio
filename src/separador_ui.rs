@@ -274,8 +274,10 @@ fn leer_letra(datos: &Path, voz: &Buf, idioma_pedido: &str, t: &Trabajo) -> Resu
         }
         match hijo.try_wait() {
             Ok(Some(estado)) => {
-                std::thread::sleep(Duration::from_millis(100));
-                while let Ok(l) = rx.try_recv() {
+                // todo lo que quedó por leer (antes se esperaba 0,1 s y con una letra larga se perdían
+                // las últimas líneas): hasta que el lector llegue al final de la salida
+                let fin = Instant::now() + Duration::from_secs(5);
+                while let Ok(l) = rx.recv_timeout(fin.saturating_duration_since(Instant::now())) {
                     leer(l);
                 }
                 if let Ok(mut d) = t.descarga.lock() {
@@ -439,6 +441,8 @@ pub(super) struct Separado {
     pub letra: Option<(String, Vec<Vec<Palabra>>)>,
     /// por qué no se pudo sacar la letra (si se pidió)
     pub letra_error: Option<String>,
+    /// lo que falló a mitad (una pista que no se pudo guardar, la IA que se cerró…): lo demás sí sigue
+    pub fallo: Option<String>,
 }
 
 /// Pistas que dejó la última separación (para escuchar las separadas o la recreación).
@@ -914,9 +918,9 @@ fn separar_ia(datos: &Path, entrada: &Path, calidad: &str, pistas: u8, t: &Traba
         }
         match hijo.try_wait() {
             Ok(Some(estado)) => {
-                // lo último que quedó en el canal
-                std::thread::sleep(Duration::from_millis(100));
-                while let Ok(l) = rx.try_recv() {
+                // lo último que quedó en el canal (hasta que el lector llegue al final de la salida)
+                let fin = Instant::now() + Duration::from_secs(5);
+                while let Ok(l) = rx.recv_timeout(fin.saturating_duration_since(Instant::now())) {
                     if let Some(r) = l.strip_prefix("ARCHIVO ") {
                         if let Some((tipo, ruta)) = r.split_once(' ') {
                             listo(tipo, Path::new(ruta));
@@ -1161,11 +1165,9 @@ impl StudioApp {
                 self.p.letra = texto_letra(&lineas);
                 self.p.karaoke = lineas;
                 self.cambios = true;
-                self.letras_panel = true;
-                self.letras_tab = 1;
-                self.letras_karaoke = true;
+                self.letra_llego();
                 let nombre = IDIOMAS_LETRA.iter().find(|i| i.0 == idioma).map(|i| i.1.to_lowercase()).unwrap_or(idioma);
-                self.msg = format!("Letra lista ({nombre}): está en el panel Letras.");
+                self.msg = format!("Letra lista ({nombre}): está en el panel Letras{}.", if self.letras_panel { "" } else { " (ábrelo con el botón «Letras»)" });
                 self.separador.resumen = None;
             }
             Err(e) if e == "cancelado" => self.msg = "Cancelado.".into(),
@@ -1284,20 +1286,19 @@ impl StudioApp {
             let lineas: Vec<Vec<Palabra>> = lineas.iter().map(|l| l.iter().map(|p| Palabra { a: p.a - corrido, b: p.b - corrido, t: p.t.clone() }).collect()).collect();
             self.p.letra = texto_letra(&lineas);
             self.p.karaoke = lineas;
-            self.letras_panel = true;
-            self.letras_tab = 1;
-            self.letras_karaoke = true;
-            letra_txt = " · la letra está en el panel Letras".to_string();
+            self.letra_llego();
+            letra_txt = if self.letras_panel { " · la letra está en el panel Letras".to_string() } else { " · la letra está en el panel Letras (ábrelo con el botón «Letras»)".to_string() };
         } else if let Some(e) = &s.letra_error {
             letra_txt = format!(" · no se pudo sacar la letra: {e}");
         }
         let acordes = s.recreacion.as_ref().map(|r| r.nombres_acordes.iter().take(8).cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         resumen.texto = format!(
-            "«{}» separada con {}: {} pistas{}{}{}{}{}{}",
+            "«{}» separada con {}: {} pistas{}{}{}{}{}{}{}",
             s.cancion,
             s.motor,
             resumen.pistas.len(),
             extra,
+            s.fallo.as_ref().map(|e| format!(" · ojo, {e}")).unwrap_or_default(),
             if s.vacias.is_empty() { String::new() } else { format!(" · sin sonido (no se pusieron): {}", s.vacias.join(", ")) },
             if acordes.is_empty() { String::new() } else { format!(" · acordes: {acordes}…") },
             if sonidos.is_empty() { String::new() } else { format!(" · sonidos sacados de la canción: {}", sonidos.iter().map(|x| match x.0.as_str() { "bombo" => "bombo", "caja" => "caja", "hihat" => "hi-hat", _ => "bajo" }).collect::<Vec<_>>().join(", ")) },
@@ -1655,6 +1656,15 @@ impl StudioApp {
 /// Todo el trabajo pesado (en otro hilo).
 #[allow(unused_variables)]
 #[allow(clippy::too_many_arguments)]
+/// Texto corto de un error al guardar: el disco lleno se dice claro.
+fn error_disco(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::StorageFull || matches!(e.raw_os_error(), Some(112) | Some(39) | Some(28)) {
+        "el disco está lleno".into()
+    } else {
+        e.to_string()
+    }
+}
+
 fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: bool, notas_ia: bool, letra: Option<(&'static str, Arc<AtomicU8>)>, t: &Trabajo, avisar: &dyn Fn(PistaLista)) -> Result<Separado, String> {
     let set = |txt: &str| {
         if let Ok(mut e) = t.etapa.lock() {
@@ -1668,6 +1678,8 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
     // cada pista se guarda y va a la Playlist apenas sale; las que casi no suenan se saltan
     let mut crudas: Vec<(String, Arc<Buf>)> = vec![];
     let mut vacias: Vec<String> = vec![];
+    // pistas que no se pudieron guardar (p. ej. el disco lleno): su audio igual sirve para la letra y la recreación
+    let mut sin_guardar: Vec<String> = vec![];
     let mut entregar = |tipo: &str, b: Buf, mostrar: bool, crudas: &mut Vec<(String, Arc<Buf>)>| -> Result<(), String> {
         if !mostrar {
             crudas.push((tipo.to_string(), Arc::new(b)));
@@ -1678,13 +1690,21 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
             return Ok(());
         }
         let name = super::herramientas_ui::nombre_libre(&dir, &format!("{cancion} - {}", nombre_pista(tipo)));
-        media::write_wav(&dir.join(&name), &b).map_err(|e| e.to_string())?;
+        if let Err(e) = media::write_wav(&dir.join(&name), &b) {
+            // antes esto cortaba todo lo que seguía (también la letra): ahora solo falta esa pista
+            let _ = std::fs::remove_file(dir.join(&name));
+            sin_guardar.push(format!("{} ({})", nombre_pista(tipo), error_disco(&e)));
+            crudas.push((tipo.to_string(), Arc::new(b)));
+            return Ok(());
+        }
         let b = Arc::new(b);
         crudas.push((tipo.to_string(), b.clone()));
         avisar(PistaLista { tipo: tipo.to_string(), archivo: name, audio: b });
         Ok(())
     };
     let motor;
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
+    let mut fallo_ia: Option<String> = None;
     if calidad < 3 {
         #[cfg(not(target_os = "android"))]
         {
@@ -1704,7 +1724,13 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
                         fallo = Some(e);
                     }
                 };
-                separar_ia(datos, &entrada, ["max", "alta", "rapida"][calidad as usize], pistas, t, &mut listo)?;
+                // si la IA se cierra a mitad pero la voz ya salió, la letra se saca igual
+                if let Err(e) = separar_ia(datos, &entrada, ["max", "alta", "rapida"][calidad as usize], pistas, t, &mut listo) {
+                    if e == "cancelado" || fallo.is_some() || !crudas.iter().any(|c| c.0 == "vocals") {
+                        return Err(fallo.unwrap_or(e));
+                    }
+                    fallo_ia = Some(if e.trim().is_empty() { "la IA se cerró antes de terminar".to_string() } else { e });
+                }
             }
             if let Some(e) = fallo {
                 return Err(e);
@@ -1769,7 +1795,13 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
             None => letra_error = Some("la canción no tiene voz".to_string()),
         }
     }
-    let recreacion = if recrear {
+    let fallo = match (fallo_ia, sin_guardar.is_empty()) {
+        (Some(e), _) => Some(e),
+        (None, false) => Some(format!("no se pudieron guardar: {}", sin_guardar.join(", "))),
+        _ => None,
+    };
+    // con la separación a medias no se recrea (faltarían instrumentos)
+    let recreacion = if recrear && fallo.is_none() {
         set("Escuchando el tempo y las notas, y eligiendo los instrumentos que más se parecen…");
         let bateria = crudas.iter().find(|c| c.0 == "drums").map(|c| &*c.1);
         let fuentes: Vec<recrear::Fuente> = crudas
@@ -1793,7 +1825,7 @@ fn separar_todo(datos: &Path, ruta: &Path, calidad: u8, pistas: u8, recrear: boo
             }
         }
     }
-    Ok(Separado { cancion, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string(), letra: letra_out, letra_error })
+    Ok(Separado { cancion, vacias, recreacion, muestras, notas_ia: !leidas.is_empty(), motor: motor.to_string(), letra: letra_out, letra_error, fallo })
 }
 
 // ============================ animaciones ============================

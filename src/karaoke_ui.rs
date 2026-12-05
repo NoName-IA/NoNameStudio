@@ -10,8 +10,42 @@ const ANTES: f32 = 0.25;
 const TAM: f32 = 21.0;
 /// Familia de la fuente en negrita (la de Spotify es gruesa).
 const NEGRITA: &str = "negrita";
+/// Animación de la letra que llega: cuánto tarda cada línea en entrar y cuánto después entra la siguiente.
+const ENTRA: f64 = 0.55;
+const ESCALON: f64 = 0.06;
+/// Desde la línea 18 todas entran juntas (que una letra larga no tarde en aparecer).
+const ESCALONES: usize = 18;
 
 impl StudioApp {
+    /// Llegó una letra nueva (del separador): queda en la pestaña Letra con el karaoke, y se anima
+    /// cuando el panel Letras está abierto (si está cerrado, al abrirlo; el botón «Letras» brilla).
+    pub(super) fn letra_llego(&mut self) {
+        self.letras_tab = 1;
+        self.letras_karaoke = true;
+        self.karaoke_ultima = None;
+        self.letra_nueva = true;
+        self.letra_anim = None;
+    }
+
+    /// Brillo que late alrededor del botón «Letras» mientras la letra nueva no se ve.
+    pub(super) fn letra_nueva_brillo(&self, ui: &Ui, r: Rect) {
+        let t = ui.input(|i| i.time);
+        let latido = (0.5 - 0.5 * (t * std::f64::consts::TAU / 1.6).cos()) as f32;
+        let p = ui.painter();
+        p.rect_stroke(r.expand(1.5 + 2.5 * latido), CornerRadius::same(7), Stroke::new(1.5, Color32::from_white_alpha((60.0 + 150.0 * (1.0 - latido)) as u8)), egui::StrokeKind::Outside);
+        // puntito de «nuevo»
+        p.circle_filled(r.right_top() + Vec2::new(-3.0, 3.0), 3.5, Color32::WHITE);
+        ui.ctx().request_repaint();
+    }
+
+    /// Cuánto entró la línea `i` de la letra que llega (0 = todavía no se ve, 1 = ya está).
+    fn letra_entrada(&self, ahora: f64, i: usize) -> f32 {
+        let Some(t0) = self.letra_anim else { return 1.0 };
+        let k = ((ahora - t0 - ESCALON * i.min(ESCALONES) as f64) / ENTRA).clamp(0.0, 1.0) as f32;
+        // sale rápido y se asienta suave
+        1.0 - (1.0 - k).powi(3)
+    }
+
     /// Segundo de la canción que suena ahora (None si no suena la canción).
     fn karaoke_ahora(&self) -> Option<f32> {
         // prueba visual: NN_KARAOKE_T finge que la canción suena en ese segundo
@@ -59,6 +93,11 @@ impl StudioApp {
 
     /// Pestaña «Letra»: el botón «Karaoke» y debajo la letra iluminada o el texto para escribir.
     pub(super) fn letra_view(&mut self, ui: &mut Ui) {
+        // la letra nueva se anima la primera vez que se ve (con el panel abierto)
+        if self.letra_nueva {
+            self.letra_nueva = false;
+            self.letra_anim = (!self.p.karaoke.is_empty() && !ui.ctx().global_style().animation_time.eq(&0.0)).then(|| ui.input(|i| i.time));
+        }
         let hay = !self.p.karaoke.is_empty();
         if !hay {
             self.letras_karaoke = false;
@@ -136,7 +175,23 @@ impl StudioApp {
         let mut saltar: Option<f32> = None;
         let ancho = ui.available_width();
         let ctx = ui.ctx().clone();
-        let salida = egui::ScrollArea::vertical().id_salt("karaoke").auto_shrink([false, false]).show(ui, |ui| {
+        // la animación de la letra que llega: empieza arriba y termina sola
+        let anim_t = ui.input(|i| i.time);
+        let empieza = self.letra_anim.is_some_and(|t0| t0 == anim_t);
+        if let Some(t0) = self.letra_anim {
+            let ultima = self.p.karaoke.len().saturating_sub(1).min(ESCALONES);
+            if anim_t - t0 > ESCALON * ultima as f64 + ENTRA {
+                self.letra_anim = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+        let mut area = egui::ScrollArea::vertical().id_salt("karaoke").auto_shrink([false, false]);
+        if empieza {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        let entradas: Vec<f32> = (0..self.p.karaoke.len()).map(|i| self.letra_entrada(anim_t, i)).collect();
+        let salida = area.show(ui, |ui| {
             ui.set_width(ancho);
             // un poco de aire arriba y abajo para que la primera y la última línea también queden al centro
             ui.add_space(ui.clip_rect().height() * 0.3);
@@ -147,7 +202,13 @@ impl StudioApp {
                 let fondo = if pasada { Color32::from_gray(128) } else { Color32::from_gray(70) };
                 let color = fondo.lerp_to_gamma(Color32::WHITE, encendida);
                 let texto = linea.iter().map(|p| p.t.as_str()).collect::<Vec<_>>().join(" ");
-                let r = ui.add(egui::Label::new(RichText::new(texto).font(fuente.clone()).color(color)).wrap().sense(Sense::click()));
+                // al llegar, cada línea sube un poco y aparece con un destello blanco que se apaga a su color
+                let e = entradas[i];
+                let color = color.lerp_to_gamma(Color32::WHITE, (1.0 - e) * 0.9).gamma_multiply(e);
+                let (pos, galley, r) = egui::Label::new(RichText::new(texto).font(fuente.clone()).color(color)).wrap().sense(Sense::click()).layout_in_ui(ui);
+                if ui.is_rect_visible(r.rect) {
+                    ui.painter().galley(pos + Vec2::new(0.0, (1.0 - e) * 18.0), galley, color);
+                }
                 let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if r.hovered() && activa != Some(i) {
                     ui.painter().rect_filled(r.rect.expand(3.0), CornerRadius::same(6), Color32::from_white_alpha(8));

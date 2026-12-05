@@ -400,6 +400,10 @@ pub struct StudioApp {
     letras_karaoke: bool,
     /// línea del karaoke que sonaba en el cuadro anterior (para seguirla al cambiar)
     karaoke_ultima: Option<usize>,
+    /// llegó una letra nueva que todavía no se vio: se anima al mostrarse el panel Letras
+    letra_nueva: bool,
+    /// cuándo empezó la animación de la letra que llega (segundos de egui)
+    letra_anim: Option<f64>,
     /// fuente en negrita del karaoke: 0 = sin cargar, 1 = cargando, 2 = lista, 3 = no hay
     negrita: u8,
     /// editor Retune abierto (y clip que se está analizando)
@@ -696,6 +700,8 @@ impl StudioApp {
             letras_tab: 0,
             letras_karaoke: false,
             karaoke_ultima: None,
+            letra_nueva: false,
+            letra_anim: None,
             negrita: 0,
             retune: None,
             retune_cargando: None,
@@ -1523,7 +1529,11 @@ impl StudioApp {
         }
         self.rec_indicator(ui);
         self.micro_boton(ui);
-        if ui.add(egui::Button::selectable(self.letras_panel, RichText::new("Letras").size(12.5)).min_size(Vec2::new(0.0, 28.0))).on_hover_text("Escribe la letra y notas de la canción (se guardan en el proyecto)").clicked() {
+        let r = ui.add(egui::Button::selectable(self.letras_panel, RichText::new("Letras").size(12.5)).min_size(Vec2::new(0.0, 28.0)));
+        if self.letra_nueva && !self.letras_panel {
+            self.letra_nueva_brillo(ui, r.rect);
+        }
+        if r.on_hover_text(if self.letra_nueva { "Ya está la letra de tu canción: ábrela aquí" } else { "Escribe la letra y notas de la canción (se guardan en el proyecto)" }).clicked() {
             self.letras_panel = !self.letras_panel;
         }
         if ui.add(egui::Button::selectable(!self.song_mode, "PAT").min_size(Vec2::new(44.0, 28.0))).on_hover_text("Patrón en bucle").clicked() {

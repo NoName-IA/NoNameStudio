@@ -230,6 +230,13 @@ impl StudioApp {
                     self.p.letra = self.p.karaoke.iter().map(|l| l.iter().map(|p| p.t.as_str()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("
 ");
                 }
+                // NN_KARAOKE_LLEGA: como si la letra llegara del separador (con su animación);
+                // con NN_KARAOKE_CERRADO el panel empieza cerrado y el botón «Letras» brilla
+                if std::env::var("NN_KARAOKE_LLEGA").is_ok() {
+                    self.letra_llego();
+                    self.letras_panel = std::env::var("NN_KARAOKE_CERRADO").is_err();
+                    return;
+                }
                 self.letras_panel = true;
                 self.letras_tab = 1;
                 self.letras_karaoke = std::env::var("NN_KARAOKE_APAGADO").is_err();
