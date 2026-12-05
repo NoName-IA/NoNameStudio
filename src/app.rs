@@ -414,6 +414,10 @@ pub struct StudioApp {
     /// editor Retune abierto (y clip que se está analizando)
     retune: Option<Retune>,
     retune_cargando: Option<u32>,
+    /// «Compartir proyecto (con audio)» en curso: resultado, audios hechos y total
+    compartiendo: Option<(mpsc::Receiver<String>, Arc<AtomicU32>, usize)>,
+    /// proyecto abierto que trae audio: se pone cuando el audio ya está en su lugar
+    abriendo: Option<(mpsc::Receiver<Result<usize, String>>, Project, PathBuf)>,
     /// sonidos parecidos a un clip: (clip, resultados, buscando)
     similares: Option<(u32, Vec<(PathBuf, f32)>, bool)>,
     /// menú «+ Añadir pista» abierto: (posición, cuadros que lleva abierto)
@@ -720,6 +724,8 @@ impl StudioApp {
             negrita: 0,
             retune: None,
             retune_cargando: None,
+            compartiendo: None,
+            abriendo: None,
             similares: None,
             menu_pista_nueva: None,
             roll_ayuda: String::new(),
@@ -1240,6 +1246,77 @@ impl StudioApp {
             None => false,
         }
     }
+    /// Guarda una copia del proyecto con todo su audio adentro, para mandarla a otro equipo.
+    fn compartir_proyecto(&mut self) {
+        self.plugins_store_state();
+        let texto = match crate::project::a_archivo(&self.p) {
+            Ok(s) => s,
+            Err(e) => {
+                self.msg = format!("No se pudo compartir: {e}");
+                return;
+            }
+        };
+        let reunido = crate::compartir::reunir(&self.p, &self.plat.data_dir);
+        let nombre = format!("{} (con audio).nns", export::safe_name(&self.p.name));
+        #[cfg(not(target_os = "android"))]
+        let path = rfd::FileDialog::new()
+            .set_title("Compartir proyecto con su audio")
+            .add_filter("Proyecto NoName Studio", &["nns"])
+            .set_directory(&self.plat.export_dir)
+            .set_file_name(nombre)
+            .save_file();
+        #[cfg(target_os = "android")]
+        let path = {
+            let _ = std::fs::create_dir_all(&self.plat.export_dir);
+            Some(self.plat.export_dir.join(nombre))
+        };
+        let Some(path) = path else { return };
+        // se arma en segundo plano (comprimir el audio toma unos segundos): la app sigue andando
+        let (tx, rx) = mpsc::channel();
+        let hechos = Arc::new(AtomicU32::new(0));
+        let total = reunido.piezas.len();
+        let h = hechos.clone();
+        std::thread::spawn(move || {
+            let r = crate::compartir::armar(&texto, &reunido, &h).and_then(|b| std::fs::write(&path, &b).map(|_| b.len()).map_err(|e| e.to_string()));
+            let msg = match r {
+                Ok(bytes) => {
+                    let aviso = if reunido.faltan.is_empty() { String::new() } else { format!(" Ojo: faltan {} audio(s) que tampoco están en este equipo.", reunido.faltan.len()) };
+                    format!("Proyecto con su audio guardado ({total} audio(s), {:.0} MB): {}.{aviso}", bytes as f64 / 1048576.0, path.display())
+                }
+                Err(e) => format!("No se pudo compartir: {e}"),
+            };
+            let _ = tx.send(msg);
+        });
+        self.compartiendo = Some((rx, hechos, total));
+        self.msg = format!("Preparando el proyecto con su audio (0 de {total})…");
+    }
+    /// Avance de «compartir» y de «abrir un proyecto con audio» (los dos van en segundo plano).
+    fn compartir_paso(&mut self, ctx: &egui::Context) {
+        if let Some((rx, hechos, total)) = &self.compartiendo {
+            match rx.try_recv() {
+                Ok(m) => {
+                    self.msg = m;
+                    self.compartiendo = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.msg = format!("Preparando el proyecto con su audio ({} de {total})…", hechos.load(Ordering::Relaxed));
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.compartiendo = None,
+            }
+        }
+        if let Some((rx, _, _)) = &self.abriendo {
+            match rx.try_recv() {
+                Ok(r) => {
+                    if let Some((_, p, path)) = self.abriendo.take() {
+                        self.poner_abierto(p, path, Some(r));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(150)),
+                Err(mpsc::TryRecvError::Disconnected) => self.abriendo = None,
+            }
+        }
+    }
     fn open_project_dialog(&mut self) {
         #[cfg(not(target_os = "android"))]
         {
@@ -1270,22 +1347,49 @@ impl StudioApp {
         self.open_path(path);
     }
     fn open_path(&mut self, path: PathBuf) {
-        match std::fs::read_to_string(&path).ok().and_then(|s| crate::project::de_archivo(&s)) {
-            Some(p) if !p.patterns.is_empty() && !p.channels.is_empty() => {
-                // otro archivo: el historial del proyecto anterior no se puede deshacer sobre este
-                // (si no, Guardar escribiría el proyecto viejo encima del archivo recién abierto)
-                self.hist.clear();
-                self.p = p;
-                self.fix_selection();
-                self.send();
-                self.reload_takes();
-                self.plugins_reload_all();
-                self.proj_path = Some(path.clone());
-                self.cambios = false;
-                self.msg = format!("Proyecto «{}» abierto.", self.p.name);
-            }
+        let leido = crate::compartir::leer(&path);
+        match leido.as_ref().and_then(|(t, _)| crate::project::de_archivo(t)) {
+            Some(p) if !p.patterns.is_empty() && !p.channels.is_empty() => match leido.and_then(|(_, cola)| cola) {
+                // trae su audio adentro (compartido desde otro equipo): se saca en segundo plano y
+                // el proyecto se pone cuando el audio ya está en su lugar
+                Some(cola) => {
+                    let (tx, rx) = mpsc::channel();
+                    let data = self.plat.data_dir.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::compartir::sacar_audios(&cola, &data));
+                    });
+                    self.msg = format!("Abriendo «{}» y sacando su audio…", p.name);
+                    self.abriendo = Some((rx, p, path));
+                }
+                None => self.poner_abierto(p, path, None),
+            },
             _ => self.msg = "Ese archivo no es un proyecto de NoName Studio.".into(),
         }
+    }
+    /// Pone el proyecto recién abierto. `traidos`: resultado de sacar el audio que traía.
+    fn poner_abierto(&mut self, p: Project, path: PathBuf, traidos: Option<Result<usize, String>>) {
+        // otro archivo: el historial del proyecto anterior no se puede deshacer sobre este
+        // (si no, Guardar escribiría el proyecto viejo encima del archivo recién abierto)
+        self.hist.clear();
+        self.p = p;
+        self.fix_selection();
+        self.send();
+        self.reload_takes();
+        self.plugins_reload_all();
+        self.proj_path = Some(path);
+        self.cambios = false;
+        let faltan = crate::compartir::reunir(&self.p, &self.plat.data_dir).faltan;
+        self.msg = match traidos {
+            Some(Err(e)) => format!("Proyecto «{}» abierto, pero no se pudo sacar su audio: {e}", self.p.name),
+            _ if !faltan.is_empty() => format!(
+                "Proyecto «{}» abierto, pero faltan {} audio(s) (por ejemplo «{}»). Si viene de otro equipo, allá usa Archivo → «Compartir proyecto (con audio)» y manda ese archivo.",
+                self.p.name,
+                faltan.len(),
+                faltan[0]
+            ),
+            Some(Ok(n)) if n > 0 => format!("Proyecto «{}» abierto con su audio ({n} archivo(s)).", self.p.name),
+            _ => format!("Proyecto «{}» abierto.", self.p.name),
+        };
     }
     fn start_export(&mut self, fmt: Format) {
         if self.job.is_some() {
@@ -1862,6 +1966,14 @@ impl StudioApp {
             if ui.button("Guardar como…").clicked() {
                 ui.close();
                 self.guardar(true);
+            }
+            if ui
+                .button("Compartir proyecto (con audio)…")
+                .on_hover_text("Guarda un .nns que lleva adentro todo su audio (pistas separadas, samples y grabaciones), para abrirlo en otro equipo o en el teléfono. Pesa más que el proyecto normal.")
+                .clicked()
+            {
+                ui.close();
+                self.compartir_proyecto();
             }
             if ui.button("Acerca de NoName Studio").clicked() {
                 ui.close();
@@ -3782,6 +3894,7 @@ impl eframe::App for StudioApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
         self.poll_export();
+        self.compartir_paso(&ctx);
         self.actualizacion_paso();
         self.poll_tune();
         self.autosave();

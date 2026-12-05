@@ -887,6 +887,18 @@ impl StudioApp {
                 e.0
             });
             let k = ((ahora - t0) as f32 / 0.16).clamp(0.0, 1.0);
+            // diálogo centrado: si la escala de la pantalla cambió (en el teléfono el zoom se pone
+            // después del primer cuadro), egui la dejaba donde estaba (arriba a la izquierda)
+            if (dialogo || self.plat.mobile) && !ctx.data(|d| d.get_temp::<bool>(id_ventana.with("movido_por_usuario"))).unwrap_or(false) {
+                if let (Some(r), Some(mut st)) = (&resp, egui::AreaState::load(ctx, id_ventana)) {
+                    let centro = pantalla.center();
+                    if st.pivot_pos.is_some_and(|p| (p - centro).length() > 1.0) {
+                        st.pivot_pos = Some(centro);
+                        ctx.memory_mut(|m| m.areas_mut().set_state(r.response.layer_id, st));
+                        ctx.request_repaint();
+                    }
+                }
+            }
             if let Some(r) = &resp {
                 if k < 1.0 {
                     movimiento::escalar_capa(ctx, r.response.layer_id, r.response.rect.center(), 0.97 + 0.03 * movimiento::salida(k));

@@ -12,6 +12,7 @@ pub mod app;
 pub mod asociacion;
 pub mod audio;
 pub mod banco;
+pub mod compartir;
 pub mod dsp;
 pub mod efectos;
 pub mod engine;
@@ -159,7 +160,8 @@ fn archivo_del_intent(dir: &std::path::Path) -> Option<std::path::PathBuf> {
             let mut tmp = vec![0i8; n as usize];
             env.get_byte_array_region(&buf, 0, &mut tmp)?;
             datos.extend(tmp.iter().map(|&b| b as u8));
-            if datos.len() > 200 << 20 {
+            // un proyecto compartido con su audio adentro puede pesar cientos de MB
+            if datos.len() > 1500 << 20 {
                 break;
             }
         }
@@ -176,8 +178,9 @@ fn archivo_del_intent(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     }
     let (nombre, datos) = r.ok()??;
     // solo proyectos de verdad (con el identificador o el formato viejo)
-    let texto = String::from_utf8(datos).ok()?;
-    project::de_archivo(&texto)?;
+    // (un proyecto compartido trae su audio después del texto: se copia entero)
+    let texto = std::str::from_utf8(compartir::partes(&datos).0).ok()?;
+    project::de_archivo(texto)?;
     // nombre limpio: la última parte de la ruta, sin la extensión
     let base = nombre.rsplit(['/', ':']).next().unwrap_or("").trim_end_matches(".json").trim_end_matches(".nns").to_string();
     let base = if base.trim().is_empty() { "Proyecto abierto".to_string() } else { base };
@@ -185,10 +188,10 @@ fn archivo_del_intent(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut destino = dir.join(format!("{base}.nns"));
     let mut i = 2;
     // si ya hay un archivo con ese nombre y es otro proyecto, no se pisa
-    while destino.exists() && std::fs::read_to_string(&destino).ok().as_deref() != Some(texto.as_str()) {
+    while destino.exists() && std::fs::read(&destino).ok().as_deref() != Some(datos.as_slice()) {
         destino = dir.join(format!("{base} ({i}).nns"));
         i += 1;
     }
-    std::fs::write(&destino, &texto).ok()?;
+    std::fs::write(&destino, &datos).ok()?;
     Some(destino)
 }

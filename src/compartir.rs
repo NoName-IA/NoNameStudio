@@ -2,15 +2,23 @@
 //! samples, grabaciones), para mandarlo a otro equipo (por ejemplo por WhatsApp al teléfono).
 //!
 //! El proyecto normal solo guarda el nombre de cada audio, que vive en la carpeta de datos de la
-//! app (`samples` o `audio`). Aquí el audio va al final del archivo, en `"audios"`: una lista de
-//! `{ carpeta, nombre, datos }` con los bytes del archivo en base64. Al abrirlo, cada audio se
-//! escribe en su carpeta (si no estaba ya) y el resto del archivo es un proyecto como cualquiera.
+//! app (`samples` o `audio`). El proyecto compartido es el mismo texto del proyecto, seguido de un
+//! byte 0, la marca [`MARCA`] y los audios en binario. Los WAV van en FLAC (compresión sin
+//! pérdida: al abrirlo se rehace el WAV con exactamente las mismas muestras) y pesan menos de la
+//! mitad; lo que ya viene comprimido (MP3, OGG…) va tal cual.
+//!
+//! Cada audio: tipo (u8: 0 = archivo tal cual, 1 = WAV en FLAC), carpeta (u8: 0 = samples,
+//! 1 = audio), largo del nombre (u16), nombre (UTF-8), largo de los datos (u64), datos. Todo en
+//! little endian.
 use crate::project::Project;
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+
+/// Lo que separa el proyecto de su audio (el texto del proyecto nunca lleva un byte 0).
+pub const MARCA: &[u8] = b"\0NNS-AUDIO-1\n";
 
 /// Un audio que va dentro del proyecto: carpeta de datos («samples» o «audio»), nombre y origen.
 pub struct Pieza {
@@ -68,77 +76,187 @@ pub fn reunir(p: &Project, data: &Path) -> Reunido {
     r
 }
 
-/// Texto del proyecto con su audio adentro. `texto` es el proyecto ya guardado (`a_archivo`).
-pub fn con_audio(texto: &str, r: &Reunido) -> Result<String, String> {
+/// Arma el archivo compartido: `texto` es el proyecto ya guardado (`a_archivo`). `hechos` cuenta
+/// los audios ya puestos (para mostrar el avance).
+pub fn armar(texto: &str, r: &Reunido, hechos: &AtomicU32) -> Result<Vec<u8>, String> {
     // los audios con ruta completa pasan a nombrarse por su nombre de archivo
     let mut texto = texto.to_string();
     for (viejo, nuevo) in &r.cambios {
         let (a, b) = (serde_json::to_string(viejo).map_err(|e| e.to_string())?, serde_json::to_string(nuevo).map_err(|e| e.to_string())?);
         texto = texto.replace(&a, &b);
     }
-    let cuerpo = texto.trim_end();
-    let cuerpo = cuerpo.strip_suffix('}').ok_or("proyecto mal formado")?.trim_end();
-    let total: u64 = r.piezas.iter().filter_map(|p| std::fs::metadata(&p.origen).ok()).map(|m| m.len()).sum();
-    let mut s = String::with_capacity(cuerpo.len() + (total as usize) * 4 / 3 + 4096);
-    s.push_str(cuerpo);
-    s.push_str(",\n  \"audios\": [");
-    for (i, p) in r.piezas.iter().enumerate() {
+    let mut out = texto.into_bytes();
+    out.extend_from_slice(MARCA);
+    for p in &r.piezas {
         let datos = std::fs::read(&p.origen).map_err(|e| format!("{}: {e}", p.nombre))?;
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str("\n    {\"carpeta\": ");
-        s.push_str(&serde_json::to_string(p.carpeta).unwrap_or_default());
-        s.push_str(", \"nombre\": ");
-        s.push_str(&serde_json::to_string(&p.nombre).map_err(|e| e.to_string())?);
-        s.push_str(", \"datos\": \"");
-        b64_poner(&datos, &mut s);
-        s.push_str("\"}");
+        let (tipo, cuerpo) = match wav_a_flac(&datos) {
+            Some(f) if f.len() < datos.len() => (1u8, f),
+            _ => (0u8, datos),
+        };
+        let nombre = p.nombre.as_bytes();
+        out.push(tipo);
+        out.push(if p.carpeta == "audio" { 1 } else { 0 });
+        out.extend_from_slice(&(nombre.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(&nombre[..nombre.len().min(u16::MAX as usize)]);
+        out.extend_from_slice(&(cuerpo.len() as u64).to_le_bytes());
+        out.extend_from_slice(&cuerpo);
+        hechos.fetch_add(1, Ordering::Relaxed);
     }
-    s.push_str("\n  ]\n}\n");
-    Ok(s)
+    Ok(out)
 }
 
-#[derive(Deserialize)]
-struct ConAudios {
-    #[serde(default)]
-    audios: Vec<AudioDentro>,
-}
-#[derive(Deserialize)]
-struct AudioDentro {
-    carpeta: String,
-    nombre: String,
-    datos: String,
+/// Separa el archivo en el texto del proyecto y los audios que trae (si trae).
+pub fn partes(datos: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match datos.iter().position(|&b| b == 0) {
+        Some(i) if datos[i..].starts_with(MARCA) => (&datos[..i], Some(&datos[i + MARCA.len()..])),
+        Some(i) => (&datos[..i], None),
+        None => (datos, None),
+    }
 }
 
-/// Si el proyecto trae audio adentro, lo escribe en la carpeta de datos (lo que ya está, igual, no
-/// se toca). Devuelve cuántos audios traía; Err si alguno no se pudo escribir.
-pub fn sacar_audios(texto: &str, data: &Path) -> Result<usize, String> {
-    if !texto.contains("\"audios\"") {
-        return Ok(0);
-    }
-    let c: ConAudios = serde_json::from_str(texto).map_err(|e| e.to_string())?;
-    for a in &c.audios {
-        // solo nombres de archivo sueltos, en «samples» o «audio» (nada de rutas)
-        let carpeta = if a.carpeta == "audio" { "audio" } else { "samples" };
-        let nombre = Path::new(&a.nombre).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        if nombre.is_empty() || nombre != a.nombre {
+/// Lee un archivo de proyecto: el texto del proyecto y los audios que trae (si trae).
+pub fn leer(path: &Path) -> Option<(String, Option<Vec<u8>>)> {
+    let datos = std::fs::read(path).ok()?;
+    let (texto, cola) = partes(&datos);
+    let texto = String::from_utf8(texto.to_vec()).ok()?;
+    let cola = cola.filter(|c| !c.is_empty()).map(<[u8]>::to_vec);
+    Some((texto, cola))
+}
+
+/// Escribe los audios que trae el proyecto en la carpeta de datos (los que ya están, con ese
+/// nombre, no se tocan). Devuelve cuántos audios traía.
+pub fn sacar_audios(cola: &[u8], data: &Path) -> Result<usize, String> {
+    let mut i = 0usize;
+    let mut n = 0;
+    let dañado = || "el audio del proyecto está incompleto (¿se cortó al enviarlo?)".to_string();
+    while i < cola.len() {
+        let tomar = |i: &mut usize, k: usize| -> Option<&[u8]> {
+            let s = cola.get(*i..*i + k)?;
+            *i += k;
+            Some(s)
+        };
+        let cab = tomar(&mut i, 4).ok_or_else(dañado)?;
+        let (tipo, carpeta, largo_nombre) = (cab[0], cab[1], u16::from_le_bytes([cab[2], cab[3]]) as usize);
+        let nombre = String::from_utf8_lossy(tomar(&mut i, largo_nombre).ok_or_else(dañado)?).to_string();
+        let largo = u64::from_le_bytes(tomar(&mut i, 8).ok_or_else(dañado)?.try_into().map_err(|_| dañado())?) as usize;
+        let cuerpo = tomar(&mut i, largo).ok_or_else(dañado)?;
+        n += 1;
+        // solo nombres de archivo sueltos (nada de rutas)
+        let limpio = Path::new(&nombre).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        if limpio.is_empty() || limpio != nombre {
             continue;
         }
-        let datos = b64_sacar(&a.datos).ok_or_else(|| format!("{nombre}: audio dañado"))?;
-        let dir = data.join(carpeta);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dir = data.join(if carpeta == 1 { "audio" } else { "samples" });
         let destino = dir.join(&nombre);
-        if std::fs::metadata(&destino).map(|m| m.len()).ok() == Some(datos.len() as u64) {
+        if destino.is_file() {
             continue;
         }
-        std::fs::write(&destino, &datos).map_err(|e| format!("{nombre}: {e}"))?;
+        let datos = match tipo {
+            1 => flac_a_wav(cuerpo).ok_or_else(|| format!("{nombre}: audio dañado"))?,
+            _ => cuerpo.to_vec(),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // primero a un archivo aparte: si algo falla no queda un audio a medias con su nombre
+        let tmp = dir.join(format!("{nombre}.parcial"));
+        std::fs::write(&tmp, &datos).map_err(|e| format!("{nombre}: {e}"))?;
+        std::fs::rename(&tmp, &destino).map_err(|e| format!("{nombre}: {e}"))?;
     }
     if let Ok(mut m) = FALTAN.lock() {
-        m.clear();
+        *m = None;
     }
-    Ok(c.audios.len())
+    Ok(n)
 }
+
+// ---------------------------------------------------------------- WAV ⇄ FLAC
+
+/// Canales, frecuencia, bits y muestras de un WAV PCM de 16 o 24 bits (lo que FLAC guarda exacto).
+fn wav_pcm(b: &[u8]) -> Option<(usize, usize, usize, &[u8])> {
+    if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut i = 12;
+    let mut fmt = None;
+    while i + 8 <= b.len() {
+        let id = &b[i..i + 4];
+        let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().ok()?) as usize;
+        let body = i + 8;
+        if id == b"fmt " {
+            let f = b.get(body..body + 16)?;
+            let tag = u16::from_le_bytes([f[0], f[1]]);
+            // PCM, o «extensible» con subformato PCM
+            let pcm = tag == 1 || (tag == 0xFFFE && b.get(body + 24..body + 26) == Some(&[1, 0]));
+            let ch = u16::from_le_bytes([f[2], f[3]]) as usize;
+            let sr = u32::from_le_bytes([f[4], f[5], f[6], f[7]]) as usize;
+            let bits = u16::from_le_bytes([f[14], f[15]]) as usize;
+            if !pcm || !(bits == 16 || bits == 24) || !(1..=8).contains(&ch) || sr == 0 {
+                return None;
+            }
+            fmt = Some((ch, sr, bits));
+        } else if id == b"data" {
+            let (ch, sr, bits) = fmt?;
+            let datos = &b[body..(body + len).min(b.len())];
+            let cuadro = ch * bits / 8;
+            return Some((ch, sr, bits, &datos[..datos.len() / cuadro * cuadro]));
+        }
+        i = body + len + (len & 1);
+    }
+    None
+}
+
+/// Comprime un WAV PCM a FLAC (sin pérdida). None si no es un WAV que FLAC pueda guardar exacto.
+fn wav_a_flac(b: &[u8]) -> Option<Vec<u8>> {
+    use flacenc::component::BitRepr;
+    use flacenc::error::Verify;
+    let (ch, sr, bits, d) = wav_pcm(b)?;
+    let muestras: Vec<i32> = if bits == 16 {
+        d.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as i32).collect()
+    } else {
+        d.chunks_exact(3).map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8).collect()
+    };
+    if muestras.is_empty() {
+        return None;
+    }
+    let cfg = flacenc::config::Encoder::default().into_verified().ok()?;
+    let src = flacenc::source::MemSource::from_samples(&muestras, ch, bits, sr);
+    let flujo = flacenc::encode_with_fixed_block_size(&cfg, src, cfg.block_size).ok()?;
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    flujo.write(&mut sink).ok()?;
+    Some(sink.into_inner())
+}
+
+/// Rehace el WAV PCM a partir del FLAC (las mismas muestras que el original).
+fn flac_a_wav(f: &[u8]) -> Option<Vec<u8>> {
+    let mut r = claxon::FlacReader::new(std::io::Cursor::new(f)).ok()?;
+    let info = r.streaminfo();
+    let (ch, sr, bits) = (info.channels as usize, info.sample_rate, info.bits_per_sample as usize);
+    if !(bits == 16 || bits == 24) {
+        return None;
+    }
+    let bytes = bits / 8;
+    let total = info.samples.map(|s| s as usize * ch * bytes).unwrap_or(0);
+    let mut out = Vec::with_capacity(44 + total);
+    out.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(ch as u16).to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * (ch * bytes) as u32).to_le_bytes());
+    out.extend_from_slice(&((ch * bytes) as u16).to_le_bytes());
+    out.extend_from_slice(&(bits as u16).to_le_bytes());
+    out.extend_from_slice(b"data\0\0\0\0");
+    // el último bloque puede venir con relleno: solo las muestras que dice el encabezado
+    let cuantas = info.samples.map(|s| s as usize * ch).unwrap_or(usize::MAX);
+    for s in r.samples().take(cuantas) {
+        let s = s.ok()?;
+        out.extend_from_slice(&s.to_le_bytes()[..bytes]);
+    }
+    let datos = (out.len() - 44) as u32;
+    out[4..8].copy_from_slice(&(datos + 36).to_le_bytes());
+    out[40..44].copy_from_slice(&datos.to_le_bytes());
+    Some(out)
+}
+
+// ---------------------------------------------------------------- audios que faltan
 
 static FALTAN: Mutex<Option<HashMap<String, (Instant, bool)>>> = Mutex::new(None);
 
@@ -156,58 +274,40 @@ pub fn falta(data: &Path, nombre: &str) -> bool {
     f
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64_poner(d: &[u8], s: &mut String) {
-    for c in d.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        s.push(B64[(n >> 18) as usize & 63] as char);
-        s.push(B64[(n >> 12) as usize & 63] as char);
-        s.push(if c.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        s.push(if c.len() > 2 { B64[n as usize & 63] as char } else { '=' });
-    }
-}
-
-fn b64_sacar(s: &str) -> Option<Vec<u8>> {
-    let mut tabla = [255u8; 256];
-    for (i, &c) in B64.iter().enumerate() {
-        tabla[c as usize] = i as u8;
-    }
-    let b = s.as_bytes();
-    if b.len() % 4 != 0 {
-        return None;
-    }
-    let mut v = Vec::with_capacity(b.len() / 4 * 3);
-    for c in b.chunks(4) {
-        let x = |k: usize| -> Option<u32> {
-            if c[k] == b'=' {
-                Some(0)
-            } else {
-                let t = tabla[c[k] as usize];
-                (t != 255).then_some(t as u32)
-            }
-        };
-        let n = x(0)? << 18 | x(1)? << 12 | x(2)? << 6 | x(3)?;
-        v.push((n >> 16) as u8);
-        if c[2] != b'=' {
-            v.push((n >> 8) as u8);
-        }
-        if c[3] != b'=' {
-            v.push(n as u8);
-        }
-    }
-    Some(v)
-}
-
 #[cfg(test)]
 mod pruebas {
+    fn wav(bits: usize, ch: usize, n: usize) -> Vec<u8> {
+        let bytes = bits / 8;
+        let mut d = vec![];
+        for i in 0..n * ch {
+            let v = (((i as f32 * 0.013).sin() * 0.7 + ((i * 7919) % 101) as f32 / 100_000.0) * if bits == 16 { 32000.0 } else { 8_000_000.0 }) as i32;
+            d.extend_from_slice(&v.to_le_bytes()[..bytes]);
+        }
+        let mut w = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&(ch as u16).to_le_bytes());
+        w.extend_from_slice(&44100u32.to_le_bytes());
+        w.extend_from_slice(&(44100 * (ch * bytes) as u32).to_le_bytes());
+        w.extend_from_slice(&((ch * bytes) as u16).to_le_bytes());
+        w.extend_from_slice(&(bits as u16).to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        w.extend_from_slice(&d);
+        let l = (w.len() - 8) as u32;
+        w[4..8].copy_from_slice(&l.to_le_bytes());
+        w
+    }
+
     #[test]
-    fn base64_ida_y_vuelta() {
-        for largo in [0usize, 1, 2, 3, 4, 5, 1000, 1001, 1002] {
-            let d: Vec<u8> = (0..largo).map(|i| (i * 37 % 256) as u8).collect();
-            let mut s = String::new();
-            super::b64_poner(&d, &mut s);
-            assert_eq!(super::b64_sacar(&s).unwrap(), d);
+    fn flac_ida_y_vuelta_exacta() {
+        for (bits, ch) in [(16, 2), (16, 1), (24, 2)] {
+            let w = wav(bits, ch, 50_000);
+            let f = super::wav_a_flac(&w).unwrap();
+            assert!(f.len() < w.len());
+            let v = super::flac_a_wav(&f).unwrap();
+            let dif = v.iter().zip(&w).position(|(a, b)| a != b);
+            assert!(dif.is_none() && v.len() == w.len(), "{bits} bits, {ch} canales: largo {} vs {}, primera diferencia {dif:?}", v.len(), w.len());
         }
     }
 }

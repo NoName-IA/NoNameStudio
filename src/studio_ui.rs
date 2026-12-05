@@ -1664,7 +1664,12 @@ impl StudioApp {
                     x += 1.0;
                 }
             } else if !file.is_empty() {
-                painter.text(r.center(), Align2::CENTER_CENTER, "cargando…", FontId::proportional(10.0), Color32::from_rgb(200, 220, 230));
+                // si el archivo no está en este equipo, nunca va a cargar: se avisa
+                if crate::compartir::falta(&self.plat.data_dir, &file) {
+                    painter.text(r.center(), Align2::CENTER_CENTER, "falta el audio", FontId::proportional(10.0), Color32::from_rgb(240, 120, 110));
+                } else {
+                    painter.text(r.center(), Align2::CENTER_CENTER, "cargando…", FontId::proportional(10.0), Color32::from_rgb(200, 220, 230));
+                }
             }
             let mut label = chn.map(|c| c.name.clone()).unwrap_or_default();
             if cl.takes.len() > 1 {
@@ -3412,7 +3417,13 @@ impl StudioApp {
                 p.vline(cx, (rect.center().y - v * 60.0)..=(rect.center().y + v * 60.0), Stroke::new(1.0, col));
             }
         } else {
-            p.text(rect.center(), Align2::CENTER_CENTER, if sp.file.is_empty() { "Carga un sample o arrástralo desde el navegador" } else { "cargando…" }, FontId::proportional(12.0), DIM);
+            p.text(rect.center(), Align2::CENTER_CENTER, if sp.file.is_empty() {
+                    "Carga un sample o arrástralo desde el navegador"
+                } else if crate::compartir::falta(&self.plat.data_dir, &sp.file) {
+                    "Falta este audio en este equipo: ábrelo con un proyecto compartido con su audio"
+                } else {
+                    "cargando…"
+                }, FontId::proportional(12.0), DIM);
         }
         let xs = |f: f32| rect.left() + f.clamp(0.0, 1.0) * rect.width();
         if sp.slice && secs > 0.0 {

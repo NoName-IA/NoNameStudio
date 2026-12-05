@@ -6,6 +6,16 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.6
+
+### Proyectos
+- «Compartir proyecto (con audio)…» en el menú Archivo: guarda un .nns que lleva adentro todo su audio (pistas separadas, samples y grabaciones). Mándalo por WhatsApp u otro medio y ábrelo en el teléfono u otra PC: el audio se pone en su lugar y suena igual. El guardado normal sigue siendo liviano, sin el audio.
+- El audio va comprimido sin pérdida: pesa menos de la mitad (una canción separada en 4 pistas pasa de 175 MB a 76 MB) y al abrirlo queda idéntico al original. Se prepara y se abre en segundo plano, sin congelar la app.
+- Si a un proyecto le falta un audio, ya no se queda en «cargando…» para siempre: el clip dice «falta el audio» y al abrirlo te avisa cuántos faltan y qué hacer.
+
+### Teléfono
+- La ventana de Novedades (y los demás cuadros) sale centrada al actualizar, como en la PC; antes quedaba arriba a la izquierda.
+
 ## 1.3.5
 
 ### Piano
