@@ -195,8 +195,9 @@ pub enum Cmd {
     /// nota tocada en vivo desde el piano de la app, con su volumen (1 = normal, hasta 2)
     NoteOnVol { ch: u32, m: u8, v: f32, g: f32 },
     NoteOff { ch: u32, m: u8 },
-    /// piano de verdad para tocar en vivo (programa General MIDI de NN Banco), aparte de los canales
-    PianoReal { on: bool, m: u8, v: f32, g: f32, prog: u16 },
+    /// piano de verdad para tocar en vivo (programa General MIDI de NN Banco), aparte de los canales.
+    /// `sala`: con sala de conciertos (el «Gran concierto»); `corto`: se suelta solo (clic en una tecla)
+    PianoReal { on: bool, m: u8, v: f32, g: f32, prog: u16, sala: bool, corto: bool },
     /// Toma de audio procesada para (patrón, canal); None la borra.
     Sample { pat: u32, ch: u32, data: Option<(Arc<Vec<f32>>, f32)> },
     /// Archivo de audio (o variante procesada) disponible para samplers y clips.
@@ -298,6 +299,11 @@ pub struct Engine {
     piano_ev: Vec<Ev>,
     piano_prog: u16,
     piano_g: f32,
+    /// «Gran concierto»: el piano pasa por una sala de conciertos ancha
+    piano_sala: bool,
+    piano_fx: Vec<(crate::efectos::EfectoP, crate::efectos::Proceso)>,
+    /// notas tocadas con un clic que se sueltan solas: (cuándo, nota)
+    piano_suelta: Vec<(u64, u8)>,
     pev: Vec<(u32, u64, Ev)>,
     evbuf: Vec<Ev>,
     clock: u64,
@@ -389,6 +395,9 @@ impl Engine {
             piano_ev: Vec::new(),
             piano_prog: 0,
             piano_g: 1.0,
+            piano_sala: false,
+            piano_fx: Vec::new(),
+            piano_suelta: Vec::new(),
             pev: Vec::with_capacity(512),
             evbuf: Vec::with_capacity(256),
             clock: 0,
@@ -581,10 +590,15 @@ impl Engine {
                     x.gain = g;
                 }
             }
-            Cmd::PianoReal { on, m, v, g, prog } => {
+            Cmd::PianoReal { on, m, v, g, prog, sala, corto } => {
                 if on {
                     self.piano_prog = prog;
                     self.piano_g = g;
+                    self.piano_sala = sala;
+                    if corto {
+                        self.piano_suelta.retain(|x| x.1 != m);
+                        self.piano_suelta.push((self.clock + (self.sr * 0.6) as u64, m));
+                    }
                 }
                 self.piano_ev.push(Ev { at: 0, on, note: m, vel: v });
             }
@@ -1366,6 +1380,7 @@ impl Engine {
             && self.prev_voice.is_none()
             && self.clicks.is_empty()
             && self.piano_ev.is_empty()
+            && self.piano_suelta.is_empty()
             && self.insts.is_empty()
             && self.inserts.values().all(|v| v.is_empty())
             && self.proj.master_inserts.is_empty()
@@ -1668,22 +1683,57 @@ impl Engine {
         }
 
         // piano para tocar en vivo (su sonido propio, directo al master)
+        // las notas de un clic se sueltan solas
+        let fin_bloque = self.clock + frames as u64;
+        if self.piano_suelta.iter().any(|x| x.0 < fin_bloque) {
+            let evs = &mut self.piano_ev;
+            self.piano_suelta.retain(|&(t, m)| {
+                if t < fin_bloque {
+                    evs.push(Ev { at: 0, on: false, note: m, vel: 0.0 });
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if self.piano.is_some() || !self.piano_ev.is_empty() {
             if self.piano.is_none() {
                 if crate::banco::lista().is_none() {
                     crate::banco::cargar_de_fondo();
                 }
-                self.piano = crate::banco::Banco::new(sr, self.piano_prog);
+                self.piano = crate::banco::Banco::con_voces(sr, self.piano_prog, 256);
             }
             if let Some(b) = self.piano.as_mut() {
                 b.programa(self.piano_prog);
                 self.tl[..frames].fill(0.0);
                 self.tr[..frames].fill(0.0);
                 b.process(&mut self.tl[..frames], &mut self.tr[..frames], &self.piano_ev);
+                if self.piano_sala {
+                    use crate::efectos::{EfectoP, Proceso, TipoEfecto as T};
+                    if self.piano_fx.is_empty() {
+                        // un poco de brillo y presencia, estéreo ancho y la sala de conciertos grande
+                        for e in crate::efectos::cadena_gran_concierto() {
+                            let pr = Proceso::new(e.tipo, sr);
+                            self.piano_fx.push((e, pr));
+                        }
+                    }
+                    let pasos_s = self.proj.bpm.max(20.0) / 60.0 * 4.0;
+                    for (e, pr) in self.piano_fx.iter_mut() {
+                        pr.procesar(&mut self.tl[..frames], &mut self.tr[..frames], e, pasos_s);
+                    }
+                }
                 let g = self.piano_g;
-                for f in 0..frames {
-                    self.mixl[f] += self.tl[f] * g;
-                    self.mixr[f] += self.tr[f] * g;
+                if self.piano_sala {
+                    // muy fuerte: un limitador suave para que los acordes grandes no saturen
+                    for f in 0..frames {
+                        self.mixl[f] += (self.tl[f] * g).tanh();
+                        self.mixr[f] += (self.tr[f] * g).tanh();
+                    }
+                } else {
+                    for f in 0..frames {
+                        self.mixl[f] += self.tl[f] * g;
+                        self.mixr[f] += self.tr[f] * g;
+                    }
                 }
             }
             // si el banco todavía se está leyendo, esas notas no suenan

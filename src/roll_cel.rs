@@ -95,7 +95,7 @@ impl StudioApp {
                 ui.add_space((libre / 2.0 - 84.0).max(4.0));
                 let grabando = self.rec_track.is_some() || self.midi_rec;
                 if boton_redondo(ui, "GRABAR", grabando, |p, c, _| { p.circle_filled(c, 5.5, RED); }).on_hover_text("Grabar lo que toques en el teclado").clicked() {
-                    self.midi_rec = !self.midi_rec;
+                    self.grabar_midi_alternar();
                     if self.midi_rec && !self.playing() {
                         self.toggle_play();
                     }

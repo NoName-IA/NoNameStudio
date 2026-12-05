@@ -496,6 +496,10 @@ impl StudioApp {
         setup_style(&cc.egui_ctx, plat.mobile);
         let _ = std::fs::create_dir_all(&plat.data_dir);
         let mut settings = StudioApp::load_settings(&plat.data_dir);
+        // el piano de verdad elegido: el banco se lee ya, así la primera nota suena
+        if settings.piano_casilla {
+            crate::banco::cargar_de_fondo();
+        }
         if plat.mobile && !settings.zoom_movil_v2 {
             settings.zoom_movil_v2 = true;
             if settings.zoom >= 1.29 {
@@ -1400,7 +1404,12 @@ impl StudioApp {
                 }
             }
         }
-        if t(self, "detener") {
+        // en el Piano Roll con el piano activo, «Mantener» gana a «Detener» si comparten tecla
+        let piano_activo = self.view == View::Roll && !self.plat.mobile && (self.settings.teclado_pc || self.settings.piano_horizontal);
+        if piano_activo && t(self, "mantener") {
+            let m = self.teclado_pc.mantener;
+            self.piano_mantener(!m);
+        } else if t(self, "detener") {
             self.detener_al_inicio();
         }
         if t(self, "grabar") {
@@ -2647,7 +2656,7 @@ impl StudioApp {
                 }
                 let apretada = self.teclado_pc.sonando.iter().any(|t| t.1 == m);
                 if apretada {
-                    painter.rect_filled(r, 2, Color32::from_rgba_unmultiplied(255, 170, 60, if negra { 200 } else { 150 }));
+                    painter.rect_filled(r, 2, if negra { Color32::from_white_alpha(80) } else { Color32::from_black_alpha(60) });
                 }
                 let col = if negra { Color32::from_gray(200) } else { Color32::from_gray(90) };
                 painter.text(Pos2::new(kx + 5.0, y + rh / 2.0), Align2::LEFT_CENTER, l, FontId::monospace((rh * 0.55).clamp(8.0, 12.0)), col);
@@ -3046,7 +3055,7 @@ impl StudioApp {
                 }
                 let mr = self.midi_rec;
                 if ui.add(egui::Button::selectable(mr, if mr { "Grabando MIDI" } else { "Grabar MIDI" })).on_hover_text("Con el patrón sonando, lo que toques en el teclado MIDI se escribe aquí").clicked() {
-                    self.midi_rec = !mr;
+                    self.grabar_midi_alternar();
                 }
                 self.teclado_pc_boton(ui, 0.0);
                 if ui.button("Vaciar").clicked() {
@@ -3075,7 +3084,7 @@ impl StudioApp {
                 if let Some(p) = resp.interact_pointer_pos() {
                     let (fx, m) = at(p);
                     if on_keys(p) {
-                        self.preview(ch, m, self.note_vel);
+                        self.piano_clic(ch, m, self.note_vel);
                     } else if let Some(n) = self.p.pattern(pid).and_then(|pp| pp.notes.get(&ch)).and_then(|ns| hit(ns, fx, m).map(|i| ns[i])) {
                         self.preview(ch, n.m, n.v);
                     }
@@ -3090,7 +3099,7 @@ impl StudioApp {
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 if on_keys(p) {
-                    self.preview(ch, at(p).1, 0.8);
+                    self.piano_clic(ch, at(p).1, 0.8);
                     return;
                 }
             }
@@ -4130,8 +4139,7 @@ fn icon_button(ui: &mut Ui, ic: Ic, size: Vec2, selected: bool, fill: Option<Col
     let hover = if fill.is_some() || selected { base.gamma_multiply(1.15) } else { Color32::from_gray(56) };
     let bg = lerp_col(base, hover, t);
     let p = ui.painter();
-    let r = rect.expand(t * 0.8);
-    p.rect_filled(r, size.y * 0.5, bg);
+    p.rect_filled(rect, size.y * 0.5, bg);
     // sobre fondo claro (plateado) el ícono va oscuro; sobre fondo oscuro, blanco
     let claro = (bg.r() as u32 * 299 + bg.g() as u32 * 587 + bg.b() as u32 * 114) / 1000 > 150;
     let col = if claro { Color32::from_gray(20) } else if selected || fill.is_some() { Color32::WHITE } else { lerp_col(Color32::from_gray(220), Color32::WHITE, t) };
@@ -4333,7 +4341,10 @@ fn setup_style(ctx: &egui::Context, mobile: bool) {
     v.widgets.hovered.bg_fill = Color32::from_gray(40);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_gray(85));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    v.widgets.hovered.expansion = 0.5;
+    // sin crecer al pasar el mouse ni al apretar: ese medio píxel de golpe se veía como un tic
+    v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.expansion = 0.0;
+    v.widgets.open.expansion = 0.0;
     v.widgets.active.weak_bg_fill = Color32::from_gray(65);
     v.widgets.active.bg_fill = Color32::from_gray(65);
     v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);

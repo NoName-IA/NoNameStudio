@@ -372,9 +372,25 @@ impl StudioApp {
                 self.roll_center = true;
                 return;
             }
+            "grabar_piano" => {
+                self.settings.piano_horizontal = true;
+                self.settings.piano_casilla = true;
+                self.settings.piano_sonido = 1;
+                self.view = View::Roll;
+                self.vista_prev = View::Roll;
+                self.grabar_midi_alternar();
+                return;
+            }
+            "piano_h" => {
+                self.settings.piano_horizontal = true;
+                self.view = View::Roll;
+                self.vista_prev = View::Roll;
+                return;
+            }
             "piano_sonido" => {
                 self.settings.piano_horizontal = true;
                 self.settings.piano_sonido = 5;
+                self.settings.piano_casilla = true;
                 self.view = View::Roll;
                 self.vista_prev = View::Roll;
                 return;
@@ -1280,121 +1296,152 @@ impl StudioApp {
     fn wave_window(&mut self, ui: &mut Ui, id: u32) {
         let Some(mut s) = self.p.channel(id).map(|c| c.synth) else { return };
         let (mut st, mut chg) = (false, false);
+        // cada caja de una fila con el mismo alto
+        let caja = |ui: &mut Ui, alto: f32, f: &mut dyn FnMut(&mut Ui)| {
+            Frame::new().fill(Color32::from_gray(19)).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_min_height(alto);
+                ui.vertical(|ui| f(ui));
+            });
+        };
+        const FILA1: f32 = 226.0;
+        const FILA2: f32 = 142.0;
+        let titulo = |ui: &mut Ui, t: &str| {
+            ui.label(RichText::new(t).strong().size(12.0).color(ACCENT2));
+        };
+        // presets: una lista desplegable (antes era una fila que estiraba la ventana)
         ui.horizontal(|ui| {
             ui.label(RichText::new("PRESET").small().color(DIM));
-            for (i, n) in SYNTH_PRESETS.iter().enumerate() {
-                if ui.button(*n).clicked() {
-                    s = SynthP::preset(i);
-                    st = true;
-                    chg = true;
-                    self.preview(id, 60, 0.9);
+            let mut elegido: Option<usize> = None;
+            egui::ComboBox::from_id_salt(("wave_preset", id)).width(200.0).selected_text("Elegir un sonido…").height(420.0).show_ui(ui, |ui| {
+                for (i, n) in SYNTH_PRESETS.iter().enumerate() {
+                    if ui.selectable_label(false, *n).clicked() {
+                        elegido = Some(i);
+                    }
                 }
+            });
+            if let Some(i) = elegido {
+                s = SynthP::preset(i);
+                st = true;
+                chg = true;
+                self.preview(id, 60, 0.9);
             }
+            ui.label(RichText::new("Doble clic en una perilla: vuelve a su valor de fábrica").small().color(DIM));
         });
+        ui.add_space(6.0);
+        // fila 1: los dos osciladores y el filtro
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             for (k, o) in s.osc.iter_mut().enumerate() {
-                Frame::new().fill(Color32::from_gray(19)).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("OSC {}", if k == 0 { "A" } else { "B" })).strong().color(ACCENT2));
-                            if ui.checkbox(&mut o.on, "").changed() {
-                                st = true;
-                                chg = true;
-                            }
-                            ui.label(RichText::new(WT_NAMES[(o.wt.round() as usize).min(4)]).small().color(DIM));
-                        });
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(200.0, 60.0), Sense::hover());
-                        let p = ui.painter();
-                        p.rect_filled(rect, 4, Color32::from_gray(11));
-                        p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, Color32::from_gray(28)));
-                        let pts: Vec<Pos2> = (0..=100).map(|i| {
+                caja(ui, FILA1, &mut |ui| {
+                    ui.horizontal(|ui| {
+                        titulo(ui, if k == 0 { "OSC A" } else { "OSC B" });
+                        if ui.checkbox(&mut o.on, "").on_hover_text("Prender o apagar este oscilador").changed() {
+                            st = true;
+                            chg = true;
+                        }
+                        ui.label(RichText::new(WT_NAMES[(o.wt.round() as usize).min(4)]).small().color(DIM));
+                    });
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0 * 46.0 + 3.0 * 4.0, 56.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, 6, Color32::from_gray(11));
+                    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, Color32::from_gray(28)));
+                    let pts: Vec<Pos2> = (0..=100)
+                        .map(|i| {
                             let ph = i as f32 / 100.0;
-                            Pos2::new(rect.left() + ph * rect.width(), rect.center().y - fx::wt_sample(o.wt, ph) * (rect.height() / 2.0 - 4.0))
-                        }).collect();
-                        p.add(egui::Shape::line(pts, Stroke::new(2.0, if o.on { ACCENT } else { Color32::GRAY })));
-                        egui::Grid::new(("osc", k)).spacing(Vec2::new(2.0, 2.0)).show(ui, |ui| {
-                            kn!(ui, st, chg, &mut o.wt, 0.0, 4.0, 2.0, "Tabla", |v| format!("{v:.2}"));
-                            let mut oc = o.oct as f32;
-                            kn!(ui, st, chg, &mut oc, -3.0, 3.0, 0.0, "Octava", |v| format!("{:+}", v.round()));
-                            o.oct = oc.round() as i32;
-                            let mut se = o.semi as f32;
-                            kn!(ui, st, chg, &mut se, -12.0, 12.0, 0.0, "Semitono", |v| format!("{:+}", v.round()));
-                            o.semi = se.round() as i32;
-                            kn!(ui, st, chg, &mut o.fine, -100.0, 100.0, 0.0, "Fino", |v| format!("{v:+.0} ct"));
-                            ui.end_row();
-                            let mut un = o.unison as f32;
-                            kn!(ui, st, chg, &mut un, 1.0, 8.0, 1.0, "Unísono", |v| format!("{}", v.round()));
-                            o.unison = un.round() as u32;
-                            kn!(ui, st, chg, &mut o.detune, 0.0, 1.0, 0.2, "Desafinar", |v| format!("{:.0}%", v * 100.0));
-                            kn!(ui, st, chg, &mut o.level, 0.0, 1.0, 0.7, "Nivel", |v| format!("{:.0}%", v * 100.0));
-                            ui.end_row();
-                        });
+                            Pos2::new(rect.left() + 4.0 + ph * (rect.width() - 8.0), rect.center().y - fx::wt_sample(o.wt, ph) * (rect.height() / 2.0 - 6.0))
+                        })
+                        .collect();
+                    p.add(egui::Shape::line(pts, Stroke::new(2.0, if o.on { ACCENT } else { Color32::GRAY })));
+                    ui.add_space(4.0);
+                    egui::Grid::new(("osc", k, id)).spacing(Vec2::new(4.0, 8.0)).show(ui, |ui| {
+                        kn!(ui, st, chg, &mut o.wt, 0.0, 4.0, 2.0, "Tabla", |v| format!("{v:.2}"));
+                        let mut oc = o.oct as f32;
+                        kn!(ui, st, chg, &mut oc, -3.0, 3.0, 0.0, "Octava", |v| format!("{:+}", v.round()));
+                        o.oct = oc.round() as i32;
+                        let mut se = o.semi as f32;
+                        kn!(ui, st, chg, &mut se, -12.0, 12.0, 0.0, "Semitono", |v| format!("{:+}", v.round()));
+                        o.semi = se.round() as i32;
+                        kn!(ui, st, chg, &mut o.fine, -100.0, 100.0, 0.0, "Fino", |v| format!("{v:+.0} ct"));
+                        ui.end_row();
+                        let mut un = o.unison as f32;
+                        kn!(ui, st, chg, &mut un, 1.0, 8.0, 1.0, "Unísono", |v| format!("{}", v.round()));
+                        o.unison = un.round() as u32;
+                        kn!(ui, st, chg, &mut o.detune, 0.0, 1.0, 0.2, "Desafinar", |v| format!("{:.0}%", v * 100.0));
+                        kn!(ui, st, chg, &mut o.level, 0.0, 1.0, 0.7, "Nivel", |v| format!("{:.0}%", v * 100.0));
+                        ui.end_row();
                     });
                 });
             }
+            caja(ui, FILA1, &mut |ui| {
+                ui.horizontal(|ui| {
+                    titulo(ui, "FILTRO");
+                    for (i, n) in ["LP", "HP", "BP"].iter().enumerate() {
+                        let ayuda = ["Paso bajo: deja los graves", "Paso alto: deja los agudos", "Paso banda: deja el medio"][i];
+                        if ui.add(egui::Button::selectable(s.ftype == i as u8, *n)).on_hover_text(ayuda).clicked() {
+                            s.ftype = i as u8;
+                            st = true;
+                            chg = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                egui::Grid::new(("filtro", id)).spacing(Vec2::new(4.0, 8.0)).show(ui, |ui| {
+                    let mut cn = log_norm(s.cutoff, 20.0, 18000.0);
+                    kn!(ui, st, chg, &mut cn, 0.0, 1.0, 0.8, "Corte", |v| format!("{} Hz", hz_txt(log_val(v, 20.0, 18000.0))));
+                    s.cutoff = log_val(cn, 20.0, 18000.0);
+                    kn!(ui, st, chg, &mut s.reso, 0.0, 1.0, 0.15, "Reso.", |v| format!("{:.0}%", v * 100.0));
+                    kn!(ui, st, chg, &mut s.fenv, -1.0, 1.0, 0.25, "Env.", |v| format!("{:+.0}%", v * 100.0));
+                    ui.end_row();
+                    kn!(ui, st, chg, &mut s.vel_filtro, 0.0, 1.0, 0.0, "Fuerza", |v| format!("{:.0}%", v * 100.0));
+                    ui.end_row();
+                });
+            });
         });
+        ui.add_space(8.0);
+        // fila 2: envolventes, LFO y salida
         ui.horizontal_top(|ui| {
-            Frame::new().fill(Color32::from_gray(19)).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("FILTRO").strong().color(ACCENT2));
-                        for (i, n) in ["LP", "HP", "BP"].iter().enumerate() {
-                            if ui.add(egui::Button::selectable(s.ftype == i as u8, *n)).clicked() {
-                                s.ftype = i as u8;
-                                st = true;
-                                chg = true;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let mut cn = log_norm(s.cutoff, 20.0, 18000.0);
-                        kn!(ui, st, chg, &mut cn, 0.0, 1.0, 0.8, "Corte", |v| format!("{} Hz", hz_txt(log_val(v, 20.0, 18000.0))));
-                        s.cutoff = log_val(cn, 20.0, 18000.0);
-                        kn!(ui, st, chg, &mut s.reso, 0.0, 1.0, 0.15, "Resonancia", |v| format!("{:.0}%", v * 100.0));
-                        kn!(ui, st, chg, &mut s.fenv, -1.0, 1.0, 0.25, "Env.", |v| format!("{:+.0}%", v * 100.0));
-                    });
-                });
-            });
+            ui.spacing_mut().item_spacing.x = 8.0;
             for (label, env) in [("AMP", &mut s.amp), ("ENV FILTRO", &mut s.fadsr)] {
-                Frame::new().fill(Color32::from_gray(19)).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(label).strong().color(ACCENT2));
-                        adsr_view(ui, env);
-                        ui.horizontal(|ui| {
-                            kn!(ui, st, chg, &mut env[0], 0.001, 3.0, 0.01, "A", |v| format!("{:.0} ms", v * 1000.0));
-                            kn!(ui, st, chg, &mut env[1], 0.001, 3.0, 0.3, "D", |v| format!("{:.0} ms", v * 1000.0));
-                            kn!(ui, st, chg, &mut env[2], 0.0, 1.0, 0.8, "S", |v| format!("{:.0}%", v * 100.0));
-                            kn!(ui, st, chg, &mut env[3], 0.005, 4.0, 0.35, "R", |v| format!("{:.0} ms", v * 1000.0));
-                        });
+                caja(ui, FILA2, &mut |ui| {
+                    titulo(ui, label);
+                    adsr_view(ui, env);
+                    ui.horizontal(|ui| {
+                        kn!(ui, st, chg, &mut env[0], 0.001, 3.0, 0.01, "Ataque", |v| format!("{:.0} ms", v * 1000.0));
+                        kn!(ui, st, chg, &mut env[1], 0.001, 3.0, 0.3, "Caída", |v| format!("{:.0} ms", v * 1000.0));
+                        kn!(ui, st, chg, &mut env[2], 0.0, 1.0, 0.8, "Sost.", |v| format!("{:.0}%", v * 100.0));
+                        kn!(ui, st, chg, &mut env[3], 0.005, 4.0, 0.35, "Final", |v| format!("{:.0} ms", v * 1000.0));
                     });
                 });
             }
-            Frame::new().fill(Color32::from_gray(19)).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("LFO").strong().color(ACCENT2));
-                    ui.horizontal(|ui| {
-                        for (i, n) in ["Filtro", "Tabla", "Tono"].iter().enumerate() {
-                            if ui.add(egui::Button::selectable(s.lfo_target == i as u8, *n)).clicked() {
-                                s.lfo_target = i as u8;
-                                st = true;
-                                chg = true;
-                            }
+            caja(ui, FILA2, &mut |ui| {
+                titulo(ui, "LFO");
+                ui.horizontal(|ui| {
+                    for (i, n) in ["Filtro", "Tabla", "Tono"].iter().enumerate() {
+                        if ui.add(egui::Button::selectable(s.lfo_target == i as u8, *n)).on_hover_text("Qué mueve el LFO").clicked() {
+                            s.lfo_target = i as u8;
+                            st = true;
+                            chg = true;
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        kn!(ui, st, chg, &mut s.lfo_rate, 0.05, 12.0, 0.3, "Vel.", |v| format!("{v:.2} Hz"));
-                        kn!(ui, st, chg, &mut s.lfo_depth, 0.0, 1.0, 0.0, "Prof.", |v| format!("{:.0}%", v * 100.0));
-                        kn!(ui, st, chg, &mut s.level, 0.0, 1.0, 0.55, "Volumen", |v| format!("{:.0}%", v * 100.0));
-                    });
-                    ui.horizontal(|ui| {
-                        kn!(ui, st, chg, &mut s.glide, 0.0, 0.5, 0.0, "Glide", |v| if v < 0.001 { "No".to_string() } else { format!("{:.0} ms", v * 1000.0) });
-                        kn!(ui, st, chg, &mut s.vel_filtro, 0.0, 1.0, 0.0, "Vel.→filtro", |v| format!("{:.0}%", v * 100.0));
-                    });
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    kn!(ui, st, chg, &mut s.lfo_rate, 0.05, 12.0, 0.3, "Veloc.", |v| format!("{v:.2} Hz"));
+                    kn!(ui, st, chg, &mut s.lfo_depth, 0.0, 1.0, 0.0, "Prof.", |v| format!("{:.0}%", v * 100.0));
+                });
+            });
+            caja(ui, FILA2, &mut |ui| {
+                titulo(ui, "SALIDA");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    kn!(ui, st, chg, &mut s.level, 0.0, 1.0, 0.55, "Volumen", |v| format!("{:.0}%", v * 100.0));
+                    kn!(ui, st, chg, &mut s.glide, 0.0, 0.5, 0.0, "Glide", |v| if v < 0.001 { "No".to_string() } else { format!("{:.0} ms", v * 1000.0) });
                 });
             });
         });
+        ui.add_space(8.0);
         // teclado para probar
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(760.0), 46.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.min_rect().width().max(600.0), 56.0), Sense::click());
         let p = ui.painter_at(rect);
         let whites: Vec<u8> = (48u8..72).filter(|m| !is_black(*m)).collect();
         let kw = rect.width() / whites.len() as f32;

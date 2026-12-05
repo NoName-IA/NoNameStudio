@@ -265,20 +265,9 @@ impl StudioApp {
             self.roll_tools(ui, ch);
         });
         ui.add_space(4.0);
-        let mr = self.midi_rec;
-        if ui.add(egui::Button::selectable(mr, if mr { "Grabando MIDI…" } else { "Grabar MIDI" }).min_size(Vec2::new(ancho, 28.0))).on_hover_text("Con el patrón sonando, lo que toques en el teclado MIDI se escribe aquí").clicked() {
-            self.midi_rec = !mr;
-        }
+        // «Grabar MIDI», el teclado de la PC, el piano horizontal y las teclas inteligentes están
+        // arriba, en la cabecera del Piano Roll
         self.boton_partitura(ui, ancho, 28.0);
-        self.teclado_pc_boton(ui, ancho);
-        let ti = self.wins.contains(&Win::Teclas);
-        if ui.add(egui::Button::selectable(ti, "Teclas inteligentes").min_size(Vec2::new(ancho, 28.0))).on_hover_text("Toca notas de la escala y acordes con el teclado de la PC (Smart Chords)").clicked() {
-            if ti {
-                self.wins.retain(|w| *w != Win::Teclas);
-            } else {
-                self.open_win(Win::Teclas);
-            }
-        }
         if ui.add(egui::Button::new(RichText::new("Vaciar el patrón").color(RED)).min_size(Vec2::new(ancho, 28.0))).on_hover_text("Borra todas las notas de este instrumento (se puede deshacer)").clicked() {
             self.snap();
             let pid = self.sel_pat;
@@ -293,6 +282,30 @@ impl StudioApp {
     /// Zoom en la cabecera del Piano Roll a pantalla completa (PC); las pestañas de las vistas van en
     /// su franja de siempre, arriba de todo.
     pub(super) fn roll_cabecera_extra(&mut self, ui: &mut Ui) {
+        // tocar: grabar, teclado de la PC, piano horizontal y teclas inteligentes
+        Frame::new().fill(Color32::from_gray(24)).corner_radius(10).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Tocar").size(11.5).color(Color32::from_gray(150)));
+                let mr = self.midi_rec;
+                let ayuda = if self.settings.piano_casilla {
+                    "Con el patrón sonando, lo que toques se escribe aquí. Con «Sonidos de piano» activada, la pista pasa a sonar con ese piano"
+                } else {
+                    "Con el patrón sonando, lo que toques (teclado MIDI, de la PC o el piano) se escribe aquí"
+                };
+                if ui.add(egui::Button::selectable(mr, if mr { "Grabando MIDI" } else { "Grabar MIDI" })).on_hover_text(ayuda).clicked() {
+                    self.grabar_midi_alternar();
+                }
+                self.teclado_pc_boton(ui, 0.0);
+                let ti = self.wins.contains(&Win::Teclas);
+                if ui.add(egui::Button::selectable(ti, "Teclas inteligentes")).on_hover_text("Toca notas de la escala y acordes con el teclado de la PC").clicked() {
+                    if ti {
+                        self.wins.retain(|w| *w != Win::Teclas);
+                    } else {
+                        self.open_win(Win::Teclas);
+                    }
+                }
+            });
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             Frame::new().fill(Color32::from_gray(24)).corner_radius(10).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
                 ui.horizontal(|ui| {

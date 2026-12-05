@@ -6,6 +6,39 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.5
+
+### Piano
+- Casilla «Sonidos de piano» en la barra del piano. Apagada (como viene), el piano suena con el instrumento de la pista: lo que tocas es lo que se va a escuchar. Prendida, suena con el piano que elijas al lado.
+- Si grabas MIDI con la casilla prendida, la pista pasa sola a sonar con ese piano (con la sala, si es el Gran concierto), así lo grabado suena igual que lo que tocaste. Se deshace con Ctrl+Z.
+- Shift + Espacio prende y apaga «Mantener» mientras tocas en el Piano Roll (en el resto de la app sigue siendo «Detener»). Se puede cambiar en Ajustes → Atajos.
+
+### NN Wave
+- Ventana ordenada: los presets van en una lista desplegable (antes una fila larga que se salía de la pantalla), las cajas van en dos filas del mismo alto, las perillas ya no se pisan y tienen nombres claros (Ataque, Caída, Sost., Final; «Fuerza» en el filtro).
+
+## 1.3.4
+
+### Piano
+- «Gran concierto» todavía más grande: suena mucho más fuerte y con una sala más larga, y un limitador suave evita que los acordes fuertes saturen.
+- El piano arranca con «Piano de cola (clásico)» elegido.
+- Al tocar el piano, las teclas se hunden y cambian de tono con una transición suave, en los grises de la app.
+
+### Piano Roll
+- «Grabar MIDI», «Teclado PC» (con su esquema de teclas), «Piano horizontal» y «Teclas inteligentes» ahora están arriba, en la barra del Piano Roll, siempre a mano. Ya no hay que bajar en el panel de la izquierda para encontrarlos.
+
+## 1.3.3
+
+### Piano
+- «Gran concierto» suena imponente: el piano de cola en una sala de conciertos grande, ancho y con más volumen, como en un teatro lleno.
+- Vuelve el piano de cola clásico, tal cual y sin sala: «Piano de cola (clásico)».
+- «Mantener» deja sonar muchas más notas a la vez: ya no se cortan las primeras cuando tocas rápido con el pedal puesto.
+- Al hacer clic en las teclas del piano de la izquierda, suenan con el sonido elegido en «Sonido».
+
+## 1.3.2
+
+### Piano
+- Más sonidos en «Sonido» de la barra del piano: Vibráfono, Sitar, Caja de música y Kalimba. El piano de cola ahora se llama «Gran concierto» y el Rhodes, «Eléctrico».
+
 ## 1.3.1
 
 ### Piano

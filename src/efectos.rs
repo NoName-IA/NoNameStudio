@@ -666,3 +666,22 @@ pub fn sincronizar(procesos: &mut Vec<Proceso>, lista: &[EfectoP], sr: f32) {
         }
     }
 }
+
+/// Efectos del «Gran concierto»: un poco de graves y brillo, estéreo ancho y una sala de conciertos
+/// grande. Los usa el piano en vivo y el canal al que se le pone ese piano.
+pub fn cadena_gran_concierto() -> Vec<EfectoP> {
+    [
+        (TipoEfecto::Grave, [0.2, 0.5, 0.5, 0.5], 1.0),
+        (TipoEfecto::Brillo, [0.45, 0.5, 0.5, 0.5], 1.0),
+        (TipoEfecto::Spreader, [0.55, 0.25, 1.0, 0.5], 1.0),
+        (TipoEfecto::Convolucion, [0.6, 0.95, 0.7, 0.14], 0.55),
+    ]
+    .into_iter()
+    .map(|(tipo, p, mezcla)| {
+        let mut e = tipo.por_defecto();
+        e.p = p;
+        e.mezcla = mezcla;
+        e
+    })
+    .collect()
+}

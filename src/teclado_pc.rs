@@ -179,14 +179,67 @@ impl StudioApp {
     }
 
     /// Programa General MIDI del piano real elegido (None = suena el instrumento del canal).
-    fn piano_real(&self) -> Option<(u16, f32)> {
-        PIANOS_REALES.get((self.settings.piano_sonido as usize).checked_sub(1)?).map(|p| (p.1, p.3))
+    pub(super) fn piano_real(&self) -> Option<(u16, f32, bool)> {
+        self.piano_elegido().map(|p| (p.1, p.3, p.4))
+    }
+
+    /// El piano de «Sonidos de piano» si la casilla está activada.
+    fn piano_elegido(&self) -> Option<&'static (&'static str, u16, &'static str, f32, bool)> {
+        if !self.settings.piano_casilla {
+            return None;
+        }
+        PIANOS_REALES.get((self.settings.piano_sonido as usize).max(1) - 1)
+    }
+
+    /// Prende o apaga «Grabar MIDI». Con «Sonidos de piano» activada, la pista pasa a sonar con el
+    /// piano elegido, así lo que grabas suena igual que lo que tocaste.
+    pub(super) fn grabar_midi_alternar(&mut self) {
+        self.midi_rec = !self.midi_rec;
+        if self.midi_rec {
+            self.piano_a_la_pista();
+        }
+    }
+
+    /// Pone el piano elegido como instrumento de la pista del Piano Roll (se puede deshacer).
+    fn piano_a_la_pista(&mut self) {
+        let Some(&(nombre, prog, _, _, sala)) = self.piano_elegido() else { return };
+        let Some(ch) = self.roll_ch() else { return };
+        self.teclado_pc_silencio();
+        self.piano_horizontal_soltar();
+        self.snap();
+        if let Some(c) = self.p.channel_mut(ch) {
+            c.inst = Inst::Banco;
+            c.gm = prog;
+            c.name = nombre.to_string();
+            if sala && !c.efectos.iter().any(|e| e.tipo == crate::efectos::TipoEfecto::Convolucion) {
+                let mut cadena = crate::efectos::cadena_gran_concierto();
+                // en vivo el Gran concierto suena unos 12 dB más fuerte: la salida del estéreo lo compensa
+                if let Some(e) = cadena.iter_mut().find(|e| e.tipo == crate::efectos::TipoEfecto::Spreader) {
+                    e.p[3] = 0.95;
+                }
+                c.efectos.extend(cadena);
+            }
+        }
+        // ya suena con la pista: la casilla se apaga y lo que tocas es lo que se graba
+        self.settings.piano_casilla = false;
+        self.save_settings();
+        self.msg = format!("La pista ahora suena con «{nombre}»: lo que grabes suena igual que lo que tocas (Ctrl+Z para deshacer).");
+        self.cambios = true;
+        self.send();
+    }
+
+    /// Clic en una tecla del piano vertical: suena corta con el sonido elegido (o el del canal).
+    pub(super) fn piano_clic(&mut self, ch: u32, m: u8, v: f32) {
+        match self.piano_real() {
+            Some((prog, nivel, sala)) => self.cmd(Cmd::PianoReal { on: true, m, v, g: self.settings.piano_vol * nivel, prog, sala, corto: true }),
+            None => self.cmd(Cmd::Preview { ch, m, v }),
+        }
     }
 
     /// Apaga una nota del piano en el canal y en el piano real (lo que esté sonando).
     fn piano_apagar(&mut self, ch: u32, m: u8) {
         self.cmd(Cmd::NoteOff { ch, m });
-        self.cmd(Cmd::PianoReal { on: false, m, v: 0.0, g: 1.0, prog: 0 });
+        self.cmd(Cmd::PianoReal { on: false, m, v: 0.0, g: 1.0, prog: 0, sala: false, corto: false });
     }
 
     /// Prende una nota del piano (`tecla` sin transponer) en el canal `ch`; devuelve la que suena.
@@ -200,7 +253,7 @@ impl StudioApp {
         let v = self.note_vel;
         self.teclado_pc.canal = ch;
         match self.piano_real() {
-            Some((prog, nivel)) => self.cmd(Cmd::PianoReal { on: true, m, v, g: self.settings.piano_vol * nivel, prog }),
+            Some((prog, nivel, sala)) => self.cmd(Cmd::PianoReal { on: true, m, v, g: self.settings.piano_vol * nivel, prog, sala, corto: false }),
             None => self.cmd(Cmd::NoteOnVol { ch, m, v, g: self.settings.piano_vol }),
         }
         if self.midi_rec && self.playing() && !self.song_mode {
@@ -372,6 +425,9 @@ impl StudioApp {
                 ui.label(RichText::new("Teclas").small().color(DIM));
                 self.piano_esquema_combo(ui, "lateral");
             });
+        } else if self.settings.teclado_pc {
+            // en una barra: el esquema justo al lado de su botón
+            self.piano_esquema_combo(ui, "barra");
         }
         // piano horizontal (el vertical del Piano Roll sigue siendo el principal)
         let h = self.settings.piano_horizontal;
@@ -455,7 +511,7 @@ impl StudioApp {
                 }
                 ui.separator();
                 let m = self.teclado_pc.mantener;
-                if ui.add(egui::Button::selectable(m, "Mantener")).on_hover_text("Como el pedal del piano: lo que sueltas sigue sonando hasta apagarlo").clicked() {
+                if ui.add(egui::Button::selectable(m, "Mantener")).on_hover_text("Como el pedal del piano: lo que sueltas sigue sonando hasta apagarlo (Shift + Espacio)").clicked() {
                     self.piano_mantener(!m);
                 }
                 ui.separator();
@@ -473,7 +529,6 @@ impl StudioApp {
                     self.save_settings();
                 }
                 ui.separator();
-                ui.label(RichText::new("SONIDO").small().color(DIM));
                 self.piano_sonido_combo(ui);
                 if !self.plat.mobile && self.settings.teclado_pc {
                     ui.separator();
@@ -481,14 +536,15 @@ impl StudioApp {
                     self.piano_esquema_combo(ui, "cabecera");
                 }
                 if self.midi_rec {
-                    ui.label(RichText::new("● grabando en el patrón").small().color(RED));
+                    ui.label(RichText::new("Grabando en el patrón").small().color(RED));
                 }
                 // a la derecha: el instrumento que suena (en el teléfono ya se ve arriba)
                 if self.plat.mobile {
                     return;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let nombre = match PIANOS_REALES.get((self.settings.piano_sonido as usize).wrapping_sub(1)) {
+                    // lo que suena de verdad al tocar: el piano elegido o la pista
+                    let nombre = match self.piano_elegido() {
                         Some(p) => p.0.to_string(),
                         None => self.p.channel(ch).map(|c| c.name.clone()).unwrap_or_default(),
                     };
@@ -502,27 +558,36 @@ impl StudioApp {
 
     /// Elegir con qué suena el piano al tocarlo: el instrumento del canal (lo normal) o un piano real.
     pub(super) fn piano_sonido_combo(&mut self, ui: &mut Ui) {
-        let actual = self.settings.piano_sonido as usize;
-        let texto = PIANOS_REALES.get(actual.wrapping_sub(1)).map_or("El del canal", |p| p.0);
-        let mut nuevo = actual;
-        egui::ComboBox::from_id_salt("piano_sonido").selected_text(texto).width(170.0).show_ui(ui, |ui| {
-            ui.selectable_value(&mut nuevo, 0, "El del canal").on_hover_text("Suena el instrumento del canal, como siempre");
-            ui.separator();
-            ui.label(RichText::new("PIANOS DE VERDAD (solo para tocar)").small().color(DIM));
-            for (i, (nombre, _, ayuda, _)) in PIANOS_REALES.iter().enumerate() {
-                ui.selectable_value(&mut nuevo, i + 1, *nombre).on_hover_text(*ayuda);
+        // casilla: apagada = suena el instrumento de la pista; prendida = el piano elegido
+        let mut casilla = self.settings.piano_casilla;
+        if ui
+            .checkbox(&mut casilla, "Sonidos de piano")
+            .on_hover_text("Apagada: el piano suena con el instrumento de la pista.\nPrendida: suena con el piano que elijas al lado. Si grabas MIDI así, la pista pasa a sonar con ese piano.")
+            .changed()
+        {
+            self.teclado_pc_silencio();
+            self.piano_horizontal_soltar();
+            self.settings.piano_casilla = casilla;
+            self.save_settings();
+            if casilla {
+                crate::banco::cargar_de_fondo();
             }
-        })
-        .response
-        .on_hover_text("Con qué suena el piano al tocarlo con el teclado o el mouse. Un piano de verdad solo cambia lo que escuchas al tocar: lo que grabas se escribe en el canal y suena con su instrumento.");
+        }
+        let actual = (self.settings.piano_sonido as usize).max(1);
+        let mut nuevo = actual;
+        ui.add_enabled_ui(casilla, |ui| {
+            let texto = PIANOS_REALES.get(actual - 1).map_or("", |p| p.0);
+            egui::ComboBox::from_id_salt("piano_sonido").selected_text(texto).width(170.0).show_ui(ui, |ui| {
+                for (i, (nombre, _, ayuda, _, _)) in PIANOS_REALES.iter().enumerate() {
+                    ui.selectable_value(&mut nuevo, i + 1, *nombre).on_hover_text(*ayuda);
+                }
+            });
+        });
         if nuevo != actual {
             self.teclado_pc_silencio();
             self.piano_horizontal_soltar();
             self.settings.piano_sonido = nuevo as u8;
             self.save_settings();
-            if nuevo > 0 {
-                crate::banco::cargar_de_fondo();
-            }
         }
     }
 
@@ -644,17 +709,35 @@ impl StudioApp {
         apretadas.extend(self.teclado_pc.sonando.iter().map(|t| t.1));
         let letras = if self.teclado_pc_activo() { self.teclado_pc_letras() } else { vec![] };
         let letra_de = |n: i32| letras.iter().find(|l| l.0 as i32 == n).map(|l| l.1.as_str());
-        let calido = Color32::from_rgb(255, 170, 60);
+        let ctx = ui.ctx().clone();
+        // cuánto está apretada cada tecla (0 a 1): baja rápido y sube suave al soltarla.
+        // Discreto, en los grises de la app: la tecla apenas se hunde y cambia de tono
+        let hundida = |n: i32, on: bool| -> f32 {
+            let id = egui::Id::new(("piano_h_tecla", n));
+            let antes: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
+            let dt = ctx.input(|i| i.stable_dt).min(0.05);
+            let v = if on { (antes + dt / 0.05).min(1.0) } else { (antes - dt / 0.22).max(0.0) };
+            ctx.data_mut(|d| d.insert_temp(id, v));
+            v
+        };
+        let mut animando = false;
         let p = ui.painter();
         let alto_letra = (wkw * 0.42).clamp(9.0, 14.0);
         for k in 0..blancas {
             let n = nota_blanca(k);
             let r = Rect::from_min_size(Pos2::new(rect.left() + k as f32 * wkw, rect.top()), Vec2::new(wkw, rect.height()));
             let on = apretadas.contains(&(n as u8));
-            p.rect_filled(r.shrink2(Vec2::new(0.5, 0.0)), CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, if on { calido } else { Color32::from_gray(238) });
+            let h = hundida(n, on);
+            animando |= h > 0.0 && h < 1.0;
+            let color = lerp_col(Color32::from_gray(238), Color32::from_gray(190), h);
+            let r = Rect::from_min_max(r.min + Vec2::new(0.0, h * 3.0), r.max);
+            p.rect_filled(r.shrink2(Vec2::new(0.5, 0.0)), CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, color);
+            if h > 0.0 {
+                p.rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width(), 6.0)), 0, Color32::from_black_alpha((70.0 * h) as u8));
+            }
             p.vline(r.left(), r.y_range(), Stroke::new(1.0, Color32::from_gray(120)));
             if let Some(l) = letra_de(n) {
-                p.text(Pos2::new(r.center().x, r.bottom() - 26.0), Align2::CENTER_CENTER, l, FontId::proportional(alto_letra), Color32::from_gray(if on { 40 } else { 110 }));
+                p.text(Pos2::new(r.center().x, r.bottom() - 26.0), Align2::CENTER_CENTER, l, FontId::proportional(alto_letra), Color32::from_gray(if on { 45 } else { 110 }));
             }
             let es_do = n % 12 == 0;
             if es_do || wkw >= 34.0 {
@@ -669,29 +752,40 @@ impl StudioApp {
             if con_negra(k) {
                 let n = nota_blanca(k) + 1;
                 let on = apretadas.contains(&(n as u8));
+                let h = hundida(n, on);
+                animando |= h > 0.0 && h < 1.0;
                 let r = negra_rect(k);
-                p.rect_filled(r, CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, if on { calido } else { Color32::from_gray(14) });
-                p.hline(r.left() + 1.0..=r.right() - 1.0, r.top() + 1.5, Stroke::new(1.0, Color32::from_gray(50)));
+                let r = Rect::from_min_max(r.min, r.max + Vec2::new(0.0, h * 2.0));
+                p.rect_filled(r, CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, lerp_col(Color32::from_gray(14), Color32::from_gray(78), h));
+                p.hline(r.left() + 1.0..=r.right() - 1.0, r.top() + 1.5, Stroke::new(1.0, lerp_col(Color32::from_gray(50), Color32::from_gray(170), h)));
                 if let Some(l) = letra_de(n) {
-                    p.text(Pos2::new(r.center().x, r.bottom() - 12.0), Align2::CENTER_CENTER, l, FontId::proportional(alto_letra * 0.9), if on { Color32::from_gray(20) } else { Color32::from_gray(215) });
+                    p.text(Pos2::new(r.center().x, r.bottom() - 12.0), Align2::CENTER_CENTER, l, FontId::proportional(alto_letra * 0.9), Color32::from_gray(215));
                 }
             }
         }
         // sombra arriba, como la tapa del piano
         p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width(), 5.0)), 0, Color32::from_black_alpha(90));
+        if animando {
+            ctx.request_repaint();
+        }
     }
 }
 
-/// Pianos de verdad para tocar en vivo: (nombre, programa General MIDI de NN Banco, descripción).
-/// Son muestras grabadas de pianos reales (banco GeneralUser GS).
-/// El último número iguala el volumen entre ellos.
-pub(super) const PIANOS_REALES: [(&str, u16, &str, f32); 8] = [
-    ("Piano de cola", 0, "Piano acústico de concierto: el sonido clásico", 1.0),
-    ("Piano brillante", 1, "Piano acústico con más agudos: corta mejor en la mezcla (pop, rock)", 1.0),
-    ("Piano de bar", 3, "Piano vertical algo desafinado, como el de una cantina o un saloon", 1.1),
-    ("Piano de cola eléctrico", 2, "Piano eléctrico de cuerdas (estilo Yamaha CP), de los 70 y 80", 0.9),
-    ("Piano eléctrico Rhodes", 4, "Piano eléctrico de lengüetas: suave, para soul, R&B y lo-fi", 2.2),
-    ("Piano eléctrico FM", 5, "El piano eléctrico de los 80 (estilo DX7): brillante y de campana", 1.05),
-    ("Clavecín", 6, "Clavecín barroco: cuerdas punteadas", 0.95),
-    ("Clavinet", 7, "Clavinet: teclado funk, percusivo", 1.8),
+/// Pianos e instrumentos de verdad para tocar en vivo:
+/// (nombre, programa General MIDI de NN Banco, descripción, nivel, con sala de conciertos).
+/// Son muestras grabadas de instrumentos reales (banco GeneralUser GS); el nivel iguala el volumen.
+pub(super) const PIANOS_REALES: [(&str, u16, &str, f32, bool); 13] = [
+    ("Gran concierto", 0, "Piano de cola en un teatro lleno: sala de conciertos grande, ancho y con mucho volumen", 5.0, true),
+    ("Piano de cola (clásico)", 0, "Piano acústico de cola, tal cual, sin sala", 1.0, false),
+    ("Piano brillante", 1, "Piano acústico con más agudos: corta mejor en la mezcla (pop, rock)", 1.0, false),
+    ("Piano de bar", 3, "Piano vertical algo desafinado, como el de una cantina o un saloon", 1.1, false),
+    ("Piano de cola eléctrico", 2, "Piano eléctrico de cuerdas (estilo Yamaha CP), de los 70 y 80", 0.9, false),
+    ("Eléctrico", 4, "Piano eléctrico de lengüetas (Rhodes): suave, para soul, R&B y lo-fi", 2.2, false),
+    ("Piano eléctrico FM", 5, "El piano eléctrico de los 80 (estilo DX7): brillante y de campana", 1.05, false),
+    ("Clavecín", 6, "Clavecín barroco: cuerdas punteadas", 0.95, false),
+    ("Clavinet", 7, "Clavinet: teclado funk, percusivo", 1.8, false),
+    ("Vibráfono", 11, "Láminas de metal con motor: suave y con vibrato, para jazz y lo-fi", 1.0, false),
+    ("Sitar", 104, "Sitar de la India: cuerdas que zumban", 0.8, false),
+    ("Caja de música", 10, "Caja de música de cuerda: dulce y tintineante", 1.2, false),
+    ("Kalimba", 108, "Piano de pulgar africano: láminas punteadas, cálido", 0.6, false),
 ];

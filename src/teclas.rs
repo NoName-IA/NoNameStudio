@@ -112,6 +112,7 @@ pub(super) const GRUPOS: [&str; 5] = ["Reproducción", "Proyecto", "Ventanas", "
 pub(super) const ACCIONES: &[(&str, &str, &str, usize)] = &[
     ("play", "Reproducir / pausar (tocar y soltar)", "Space", 0),
     ("detener", "Detener", "Shift+Space", 0),
+    ("mantener", "«Mantener» del piano (en el Piano Roll)", "Shift+Space", 0),
     ("grabar", "Grabar", "Ctrl+R", 0),
     ("pat_song", "Cambiar PAT / SONG", "Enter", 0),
     ("metronomo", "Metrónomo", "M", 0),
@@ -170,7 +171,8 @@ pub(super) const PADS_IDS: [&str; 16] = ["pad1", "pad2", "pad3", "pad4", "pad5",
 
 /// Pares que pueden compartir tecla a propósito: Espacio tocado = play, Espacio mantenido = mano.
 fn pueden_compartir(a: &str, b: &str) -> bool {
-    matches!((a, b), ("play", "mano") | ("mano", "play"))
+    // y Shift+Espacio: «Mantener» en el Piano Roll con el piano activo, «Detener» en lo demás
+    matches!((a, b), ("play", "mano") | ("mano", "play") | ("detener", "mantener") | ("mantener", "detener"))
 }
 
 /// Los pads solo se tocan con los Pads a la vista y las acciones del resto solo fuera de ellos,

@@ -73,11 +73,16 @@ pub struct Banco {
 impl Banco {
     /// None si el banco todavía no está leído.
     pub fn new(sr: f32, prog: u16) -> Option<Self> {
+        Self::con_voces(sr, prog, 64)
+    }
+
+    /// Como `new`, con más voces (el piano en vivo con «Mantener» deja muchas notas sonando).
+    pub fn con_voces(sr: f32, prog: u16, voces: usize) -> Option<Self> {
         let f = lista()?;
         let mut st = SynthesizerSettings::new(sr.round() as i32);
         // la reverb y el coro los pone el canal (envíos del mixer)
         st.enable_reverb_and_chorus = false;
-        st.maximum_polyphony = 64;
+        st.maximum_polyphony = voces;
         let mut s = Synthesizer::new(&f, &st).ok()?;
         // sale bajo (unos −17 dB de pico): se sube al nivel de los otros instrumentos
         s.set_master_volume(1.4);

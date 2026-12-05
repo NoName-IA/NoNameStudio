@@ -140,7 +140,11 @@ pub(super) struct Settings {
     /// transposición del piano en semitonos
     pub piano_transp: i32,
     /// sonido del piano al tocarlo en vivo: 0 = el instrumento del canal; 1… = un piano real (PIANOS_REALES)
+    /// el piano elegido en «Sonidos de piano» (1… = PIANOS_REALES; arranca en el clásico)
+    #[serde(rename = "sonido_piano")]
     pub piano_sonido: u8,
+    /// casilla «Sonidos de piano»: el piano suena con el piano elegido y no con el instrumento de la pista
+    pub piano_casilla: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -210,7 +214,9 @@ impl Default for Settings {
             piano_esquema: 0,
             piano_vol: 1.0,
             piano_transp: 0,
-            piano_sonido: 0,
+            // el piano de cola clásico (PIANOS_REALES[1])
+            piano_sonido: 2,
+            piano_casilla: false,
         }
     }
 }
