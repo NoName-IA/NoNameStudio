@@ -192,6 +192,8 @@ pub enum Cmd {
     Preview { ch: u32, m: u8, v: f32 },
     /// teclado MIDI: nota sostenida hasta NoteOff
     NoteOn { ch: u32, m: u8, v: f32 },
+    /// nota tocada en vivo desde el piano de la app, con su volumen (1 = normal, hasta 2)
+    NoteOnVol { ch: u32, m: u8, v: f32, g: f32 },
     NoteOff { ch: u32, m: u8 },
     /// Toma de audio procesada para (patrón, canal); None la borra.
     Sample { pat: u32, ch: u32, data: Option<(Arc<Vec<f32>>, f32)> },
@@ -557,6 +559,14 @@ impl Engine {
             Cmd::Metronome(b) => self.metro = b,
             Cmd::Preview { ch, m, v } => self.live(ch, m, v, false),
             Cmd::NoteOn { ch, m, v } => self.live(ch, m, v, true),
+            Cmd::NoteOnVol { ch, m, v, g } => {
+                let antes = self.voices.len();
+                self.live(ch, m, v, true);
+                let n = self.voices.len();
+                for x in self.voices[antes.min(n)..].iter_mut() {
+                    x.gain = g;
+                }
+            }
             Cmd::NoteOff { ch, m } => {
                 if let Some(ci) = self.proj.channels.iter().position(|c| c.id == ch) {
                     for v in self.voices.iter_mut().filter(|v| v.ch == ci && v.held && v.note == m) {
@@ -1434,8 +1444,8 @@ impl Engine {
                     break;
                 }
                 let (a, b) = v.next2(sr);
-                l[f] += a * gl;
-                r[f] += b * gr;
+                l[f] += a * gl * v.gain;
+                r[f] += b * gr * v.gain;
             }
         }
         self.voices.retain(|v| !v.done);

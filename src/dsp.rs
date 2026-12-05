@@ -194,6 +194,8 @@ pub struct Voice {
     /// caídas exponenciales que se actualizan multiplicando (valor y factor por muestra)
     ex: [f32; 2],
     exf: [f32; 2],
+    /// volumen extra de la voz (el del piano para tocar en vivo; 1 = sin cambio)
+    pub gain: f32,
 }
 
 /// Reproducción de un archivo (NN Sampler y clips de audio).
@@ -252,7 +254,7 @@ impl Voice {
             Inst::Crash => (Biquad::new(FType::High, (4200.0 * k).min(15000.0), 0.7, 0.0, sr), Biquad::new(FType::Band, 3300.0 * k, 0.6, 0.0, sr), 2.0 * d + 0.1),
         };
         let note = m.round().clamp(0.0, 127.0) as u8;
-        Voice { ch, kind, delay, t: 0.0, end, vel, freq: mtof(m), k, d, len, ph: [0.0; 4], f1, f2, rng, m, wave: None, sample: None, spos: 0.0, srate: 1.0, done: false, note, held: false, smp: None, pan: 0.0, clip: None, ex: [1.0; 2], exf: [0.0; 2] }
+        Voice { ch, kind, delay, t: 0.0, end, vel, freq: mtof(m), k, d, len, ph: [0.0; 4], f1, f2, rng, m, wave: None, sample: None, spos: 0.0, srate: 1.0, done: false, note, held: false, smp: None, pan: 0.0, clip: None, ex: [1.0; 2], exf: [0.0; 2], gain: 1.0 }
     }
 
     /// Voz que reproduce un archivo. `len` = duración de la nota (s); `max_t` = tope (s).

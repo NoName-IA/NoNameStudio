@@ -228,130 +228,13 @@ impl StudioApp {
         }
     }
 
-    /// Teclado de piano para tocar en vivo con varios dedos (suena en el canal del Piano Roll).
+    /// Teclado de piano para tocar en vivo con varios dedos (el mismo piano horizontal de la PC).
     pub(super) fn roll_teclado_vivo(&mut self, ui: &mut Ui, ch: u32) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("OCTAVA").small().color(DIM));
-            if ui.small_button("−").clicked() {
-                self.roll_octava = (self.roll_octava - 1).max(1);
-            }
-            ui.label(RichText::new(format!("C{}", self.roll_octava)).strong());
-            if ui.small_button("+").clicked() {
-                self.roll_octava = (self.roll_octava + 1).min(6);
-            }
-            if self.midi_rec {
-                ui.label(RichText::new("● grabando en el patrón").small().color(RED));
-            }
-        });
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        // teclas blancas visibles según el ancho (mínimo 2 octavas)
-        let blancas = ((rect.width() / 46.0).floor() as usize).max(14);
-        let wkw = rect.width() / blancas as f32;
-        let base = (self.roll_octava as i32 + 1) * 12; // C de la octava elegida (C4 = 60)
-        const PASO_BLANCA: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
-        let nota_blanca = |k: usize| base + (k / 7) as i32 * 12 + PASO_BLANCA[k % 7];
-        let tiene_negra = |k: usize| !matches!(k % 7, 2 | 6);
-        let negra_rect = |k: usize| Rect::from_min_size(Pos2::new(rect.left() + (k as f32 + 1.0) * wkw - wkw * 0.3, rect.top()), Vec2::new(wkw * 0.6, rect.height() * 0.6));
-        let nota_en = |p: Pos2| -> Option<u8> {
-            if !rect.contains(p) {
-                return None;
-            }
-            for k in 0..blancas {
-                if tiene_negra(k) && negra_rect(k).contains(p) {
-                    return Some((nota_blanca(k) + 1).clamp(0, 127) as u8);
-                }
-            }
-            let k = (((p.x - rect.left()) / wkw).floor() as usize).min(blancas - 1);
-            Some(nota_blanca(k).clamp(0, 127) as u8)
-        };
-        // cada dedo (o el mouse) toca su nota; al deslizar cambia de tecla
-        let mut ahora: std::collections::HashMap<u64, u8> = Default::default();
-        ui.input(|i| {
-            for e in &i.events {
-                if let egui::Event::Touch { id, phase, pos, .. } = e {
-                    match phase {
-                        egui::TouchPhase::Start | egui::TouchPhase::Move => {
-                            self.roll_dedos.insert(id.0, *pos);
-                        }
-                        _ => {
-                            self.roll_dedos.remove(&id.0);
-                        }
-                    }
-                }
-            }
-        });
-        for (id, p) in &self.roll_dedos {
-            if let Some(n) = nota_en(*p) {
-                ahora.insert(*id, n);
-            }
-        }
-        if self.roll_dedos.is_empty() && resp.is_pointer_button_down_on() {
-            if let Some(n) = resp.interact_pointer_pos().and_then(nota_en) {
-                ahora.insert(u64::MAX, n);
-            }
-        }
-        // apagar las que se soltaron o cambiaron, prender las nuevas
-        let antes = std::mem::take(&mut self.roll_tocando);
-        for (id, n) in &antes {
-            if ahora.get(id) != Some(n) {
-                self.cmd(Cmd::NoteOff { ch, m: *n });
-            }
-        }
-        for (id, n) in &ahora {
-            if antes.get(id) != Some(n) {
-                let vel = self.note_vel;
-                self.cmd(Cmd::NoteOn { ch, m: *n, v: vel });
-                // grabando: la nota queda escrita en el patrón donde va el cabezal
-                if self.midi_rec {
-                    if let Some(pp) = self.local_step() {
-                        let paso = pp.round() as u32;
-                        let largo = self.note_len.max(1);
-                        let pid = self.sel_pat;
-                        if let Some(pat) = self.p.pattern_mut(pid) {
-                            let len = pat.len_steps();
-                            pat.notes.entry(ch).or_default().push(Note { s: paso % len, l: largo.min(len - paso % len), m: *n, v: vel, o: 0.0 });
-                        }
-                        self.cambios = true;
-                        self.send();
-                    }
-                }
-            }
-        }
-        self.roll_tocando = ahora;
-        if !self.roll_tocando.is_empty() || !self.roll_dedos.is_empty() {
-            ui.ctx().request_repaint();
-        }
-        // dibujo: blancas con su nombre abajo (C con la octava) y negras encima
-        let sonando: Vec<u8> = self.roll_tocando.values().copied().collect();
-        let p = ui.painter();
-        for k in 0..blancas {
-            let n = nota_blanca(k);
-            let r = Rect::from_min_size(Pos2::new(rect.left() + k as f32 * wkw, rect.top()), Vec2::new(wkw, rect.height()));
-            let on = sonando.contains(&(n as u8));
-            p.rect_filled(r.shrink2(Vec2::new(0.5, 0.0)), 0, if on { Color32::from_gray(185) } else { Color32::from_gray(238) });
-            p.vline(r.left(), r.y_range(), Stroke::new(1.0, Color32::from_gray(120)));
-            let es_do = n % 12 == 0;
-            let nombre = if es_do { format!("C{}", n / 12 - 1) } else { ["C", "D", "E", "F", "G", "A", "B"][k % 7].to_string() };
-            p.text(Pos2::new(r.center().x, r.bottom() - 10.0), Align2::CENTER_CENTER, nombre, FontId::proportional(if es_do { 12.0 } else { 10.0 }), Color32::from_gray(if es_do { 30 } else { 140 }));
-            if es_do {
-                p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 3.0, r.bottom() - 3.0), Vec2::new(r.width() - 6.0, 3.0)), 1, ACCENT);
-            }
-        }
-        for k in 0..blancas {
-            if tiene_negra(k) && k + 1 < blancas {
-                let n = nota_blanca(k) + 1;
-                let on = sonando.contains(&(n as u8));
-                p.rect_filled(negra_rect(k), 2, if on { Color32::from_gray(90) } else { Color32::from_gray(12) });
-            }
-        }
+        self.piano_horizontal(ui, ch);
     }
 
     /// Apaga las notas del teclado en vivo (al cerrarlo o salir del Piano Roll).
-    pub(super) fn roll_teclado_soltar(&mut self, ch: u32) {
-        let viejas: Vec<u8> = self.roll_tocando.drain().map(|(_, n)| n).collect();
-        for n in viejas {
-            self.cmd(Cmd::NoteOff { ch, m: n });
-        }
-        self.roll_dedos.clear();
+    pub(super) fn roll_teclado_soltar(&mut self, _ch: u32) {
+        self.piano_horizontal_soltar();
     }
 }

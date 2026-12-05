@@ -14,6 +14,76 @@ pub(super) struct VariosCopia {
 }
 
 impl StudioApp {
+    /// Paso donde está el cabezal de la Playlist (sonando, donde va; parado, desde donde va a sonar).
+    pub(super) fn paso_cabezal(&self) -> u32 {
+        if self.song_mode && self.playing() {
+            self.pos_suave().round().max(0.0) as u32
+        } else {
+            self.play_from
+        }
+    }
+
+    /// Corta en el cabezal todos los clips elegidos que cruza (audio y automatización). Los clips de
+    /// patrón no se cortan: su largo es el del patrón.
+    pub(super) fn cortar_en_cabezal(&mut self) {
+        let paso = self.paso_cabezal();
+        let grupo = self.clips_elegidos();
+        if grupo.is_empty() {
+            self.msg = "Elige uno o más clips (clic, Ctrl+clic o un recuadro) y pon el cabezal donde quieras cortar.".into();
+            return;
+        }
+        let cruza: Vec<(Kind, usize)> = grupo.into_iter().filter(|&(k, i)| self.lugar_de_clip(k, i).is_some_and(|(_, s, l)| paso > s && paso < s + l)).collect();
+        let patrones = cruza.iter().filter(|c| c.0 == Kind::Pat).count();
+        let ids: Vec<(Kind, u32)> = cruza.iter().filter(|c| c.0 != Kind::Pat).map(|&(k, i)| (k, self.id_de_clip(k, i))).collect();
+        if ids.is_empty() {
+            self.msg = if patrones > 0 {
+                "Los clips de patrón no se cortan (duran lo que su patrón): corta clips de audio o de automatización.".into()
+            } else {
+                "El cabezal no pasa por los clips elegidos: ponlo encima de ellos para cortarlos.".into()
+            };
+            return;
+        }
+        self.snap();
+        let mut n = 0;
+        for (k, id) in ids {
+            let ok = match k {
+                Kind::Audio => self.dividir_audio(id, paso),
+                _ => self.dividir_auto(id, paso),
+            };
+            n += ok as usize;
+        }
+        self.cambios = true;
+        self.send();
+        let cuantos = if n == 1 { "Clip cortado".to_string() } else { format!("{n} clips cortados") };
+        let saltados = if patrones > 0 { format!(" ({patrones} de patrón no se cortan)") } else { String::new() };
+        self.msg = format!("{cuantos} en el cabezal{saltados}. Ctrl+Z lo deshace.");
+    }
+
+    /// Parte un clip de automatización en dos en el paso `step`: la curva sigue igual en las dos partes.
+    fn dividir_auto(&mut self, id: u32, step: u32) -> bool {
+        let Some(a) = self.p.autos.iter().find(|a| a.id == id).cloned() else { return false };
+        if step <= a.start || step >= a.start + a.len {
+            return false;
+        }
+        let d = step - a.start;
+        let x = d as f32 / a.len as f32;
+        let v = a.at(x);
+        let mut izq: Vec<[f32; 2]> = a.pts.iter().filter(|p| p[0] < x).map(|p| [p[0] / x, p[1]]).collect();
+        izq.push([1.0, v]);
+        let mut der = vec![[0.0, v]];
+        der.extend(a.pts.iter().filter(|p| p[0] > x).map(|p| [(p[0] - x) / (1.0 - x), p[1]]));
+        if der.len() == 1 {
+            der.push([1.0, v]);
+        }
+        let nid = self.p.new_id();
+        if let Some(x) = self.p.autos.iter_mut().find(|x| x.id == id) {
+            x.len = d;
+            x.pts = izq;
+        }
+        self.p.autos.push(AutoClip { id: nid, start: step, len: a.len - d, pts: der, ..a });
+        true
+    }
+
     /// Busca un clip recordado: primero en su índice; si la lista cambió, por su lugar.
     pub(super) fn resolver_clip(&self, r: ClipRef) -> Option<(Kind, usize)> {
         let (kind, idx, track, start) = r;

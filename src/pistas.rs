@@ -361,6 +361,10 @@ impl StudioApp {
             ctx.copy_text("NoName Studio · copia de la playlist".into());
             self.copia_sistema = true;
         }
+        // cortar los clips elegidos donde está el cabezal
+        if t(self, "cortar_cabezal") {
+            self.cortar_en_cabezal();
+        }
         // pegar sirve aunque no haya nada elegido (en la pista 1, en el cursor)
         if t(self, "pegar") {
             self.pegar_atajo();

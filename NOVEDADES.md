@@ -6,6 +6,22 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.2.12
+
+### Piano
+- Piano horizontal (opcional) debajo del Piano Roll; el vertical sigue siendo el principal. Se prende con «Piano horizontal» y se toca con el mouse o con el teclado. Cada tecla muestra su letra y se ilumina mientras suena.
+- Arriba del piano: transposición en semitonos, «Mantener» (como el pedal: lo que sueltas sigue sonando), volumen del piano (hasta 200 %) y el instrumento que suena.
+- Nuevo esquema de teclas «1 2 3… Q W E…», como los pianos virtuales: 1 … 0, Q … P, A … L y Z … M son 5 octavas de teclas blancas (de C2 a C7) y con Shift tocas la negra. El de antes, «A S D F…», sigue y se elige en «Teclas».
+- En el teléfono, el teclado del Piano Roll también tiene transposición, «Mantener» y volumen.
+
+## 1.2.11
+
+### Piano Roll
+- Tócalo con el teclado de la PC, el de escribir: la fila A S D F G H J K L Ñ son las teclas blancas y W E T Y U O P las negras. Z y X bajan y suben una octava; C y V, la fuerza. Cada tecla del piano muestra su letra y se ilumina mientras la tocas. Con «Grabar MIDI» y el patrón sonando, lo que tocas se escribe. Se prende o apaga con «Tocar con el teclado de la PC».
+
+### Playlist
+- «Cortar en el cabezal» (Ctrl+B): corta el clip o los clips elegidos justo donde está el cabezal. Sirve con clips de audio y de automatización.
+
 ## 1.2.10
 
 ### Letra de la canción
@@ -111,7 +127,7 @@ APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instal
 - Recrea la canción en el proyecto con sus propios sonidos (batería y 808 afinado) y los instrumentos que más se parecen.
 
 ### Piano Roll y Playlist
-- Piano Roll al estilo FL Studio y BandLab: panel lateral, fuerza de cada nota, transponer, humanizar, llevar a la escala y partitura.
+- Piano Roll renovado: panel lateral, fuerza de cada nota, transponer, humanizar, llevar a la escala y partitura.
 - Playlist más cómoda: elegir varios clips y pistas, copiar y pegar donde quieras, arrastre suave y regla fija.
 - Compás a elección (3/4, 6/8…), Teclas inteligentes con acordes y Paleta de loops que combinan.
 

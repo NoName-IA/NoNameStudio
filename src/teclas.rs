@@ -138,6 +138,7 @@ pub(super) const ACCIONES: &[(&str, &str, &str, usize)] = &[
     ("copiar", "Copiar la pista o el clip elegido", "Ctrl+C", 3),
     ("cortar", "Cortar la pista o el clip elegido", "Ctrl+X", 3),
     ("pegar", "Pegar", "Ctrl+V", 3),
+    ("cortar_cabezal", "Cortar los clips elegidos en el cabezal", "Ctrl+B", 3),
     ("duplicar", "Duplicar la pista o el clip elegido", "Ctrl+D", 3),
     ("renombrar", "Renombrar la pista elegida", "F2", 3),
     ("elegir_arriba", "Elegir la pista de arriba", "Up", 3),

@@ -87,6 +87,9 @@ mod roll_partitura;
 #[path = "teclas_inteligentes.rs"]
 mod teclas_inteligentes;
 use teclas_inteligentes::TeclasInt;
+#[path = "teclado_pc.rs"]
+mod teclado_pc;
+use teclado_pc::TecladoPc;
 use utilidades_ui::{Afinador, AutoVivo, Latencia};
 use herramientas_ui::Salida;
 use retune_view::Retune;
@@ -422,6 +425,8 @@ pub struct StudioApp {
     /// pestañas de las vistas: animación y si el último cambio fue con F5…F8
     anim_vistas: AnimVistas,
     teclas_int: TeclasInt,
+    /// tocar el Piano Roll con el teclado de la PC
+    teclado_pc: TecladoPc,
     /// zoom de la Playlist y del Piano Roll en el cuadro anterior (para vincularlos)
     zoom_prev: (f32, f32),
     /// el zoom del Piano Roll lo cambiaste tú en este cuadro (no el ajuste automático)
@@ -712,6 +717,7 @@ impl StudioApp {
             roll_borrando: false,
             anim_vistas: AnimVistas::default(),
             teclas_int: TeclasInt::default(),
+            teclado_pc: TecladoPc::default(),
             zoom_prev: (0.0, 0.0),
             zoom_toque: false,
             roll_partitura: false,
@@ -2617,6 +2623,28 @@ impl StudioApp {
                 painter.rect_filled(Rect::from_min_size(Pos2::new(kx + KW - 4.0, y + 1.0), Vec2::new(4.0, rh - 2.0)), 1, col);
             }
         }
+        // teclado de la PC: la letra de cada tecla y las que estás tocando, iluminadas
+        if self.teclado_pc_activo() {
+            let ancho_negra = (KW * 0.62).round();
+            for (m, l) in self.teclado_pc_letras() {
+                if !(LOW..=HIGH).contains(&m) {
+                    continue;
+                }
+                let y = row_y(m);
+                let negra = is_black(m);
+                let w = if negra { ancho_negra } else { KW - 1.0 };
+                let r = Rect::from_min_size(Pos2::new(kx, y + 1.0), Vec2::new(w, rh - 2.0));
+                if !rect.intersects(r) {
+                    continue;
+                }
+                let apretada = self.teclado_pc.sonando.iter().any(|t| t.1 == m);
+                if apretada {
+                    painter.rect_filled(r, 2, Color32::from_rgba_unmultiplied(255, 170, 60, if negra { 200 } else { 150 }));
+                }
+                let col = if negra { Color32::from_gray(200) } else { Color32::from_gray(90) };
+                painter.text(Pos2::new(kx + 5.0, y + rh / 2.0), Align2::LEFT_CENTER, l, FontId::monospace((rh * 0.55).clamp(8.0, 12.0)), col);
+            }
+        }
         painter.vline(kx + KW - 0.5, rect.y_range(), Stroke::new(1.0, Color32::from_gray(10)));
     }
 
@@ -2670,7 +2698,16 @@ impl StudioApp {
             self.roll_panel = abierto && self.roll_panel;
         }
         if !cel {
-            // PC: herramientas en un panel a la izquierda (como el editor MIDI de BandLab)
+            // PC: el piano horizontal (si está prendido) abajo, a todo lo ancho
+            if self.settings.piano_horizontal {
+                egui::Panel::bottom("piano_h")
+                    .exact_size(178.0)
+                    .frame(Frame::new().fill(Color32::from_gray(14)).inner_margin(Margin::symmetric(8, 6)).stroke(Stroke::new(1.0, LINE)))
+                    .show(ui, |ui| self.piano_horizontal(ui, ch));
+            } else if !self.roll_tocando.is_empty() {
+                self.piano_horizontal_soltar();
+            }
+            // PC: herramientas en un panel a la izquierda
             self.roll_lateral(ui, ch);
         }
         if self.roll_partitura {
@@ -2995,6 +3032,7 @@ impl StudioApp {
                 if ui.add(egui::Button::selectable(mr, if mr { "Grabando MIDI" } else { "Grabar MIDI" })).on_hover_text("Con el patrón sonando, lo que toques en el teclado MIDI se escribe aquí").clicked() {
                     self.midi_rec = !mr;
                 }
+                self.teclado_pc_boton(ui, 0.0);
                 if ui.button("Vaciar").clicked() {
                     if let Some(id) = rc {
                         self.snap();
@@ -3724,6 +3762,7 @@ impl eframe::App for StudioApp {
         self.autosave();
         self.files_poll();
         self.teclas_int_paso(&ctx);
+        self.teclado_pc_paso(&ctx);
         self.zoom_sync();
         self.instrumento_sync();
         self.auto_vivo_paso();

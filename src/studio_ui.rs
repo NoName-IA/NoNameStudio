@@ -129,6 +129,16 @@ pub(super) struct Settings {
     pub version_vista: String,
     /// últimos instrumentos agregados (explorador de instrumentos, categoría «Recientes»)
     pub inst_recientes: Vec<String>,
+    /// tocar el Piano Roll con el teclado de la PC (A S D F… = teclas blancas)
+    pub teclado_pc: bool,
+    /// piano horizontal debajo del Piano Roll (el vertical sigue siendo el principal)
+    pub piano_horizontal: bool,
+    /// teclas del teclado de la PC: 0 = «A S D F…» (Ableton), 1 = «1 2 3… Q W E…» (piano virtual)
+    pub piano_esquema: u8,
+    /// volumen del piano al tocarlo en vivo (1 = normal, hasta 2)
+    pub piano_vol: f32,
+    /// transposición del piano en semitonos
+    pub piano_transp: i32,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -193,6 +203,11 @@ impl Default for Settings {
             act_manual: false,
             version_vista: String::new(),
             inst_recientes: vec![],
+            teclado_pc: true,
+            piano_horizontal: false,
+            piano_esquema: 0,
+            piano_vol: 1.0,
+            piano_transp: 0,
         }
     }
 }
@@ -1164,6 +1179,9 @@ impl StudioApp {
                 self.pl_bw = (self.pl_bw * 1.3).min(240.0);
             }
             self.boton_vincular_zoom(ui);
+            if ui.button("Cortar en el cabezal").on_hover_text(format!("Corta los clips elegidos justo donde está el cabezal{}", self.atajo("cortar_cabezal").map(|a| format!(" ({})", a.texto())).unwrap_or_default())).clicked() {
+                self.cortar_en_cabezal();
+            }
             if ui.button("Importar audio…").clicked() {
                 // en el teléfono se abre el selector de archivos del teléfono; en la PC, el de Windows
                 if self.plat.mobile {
@@ -3111,11 +3129,21 @@ impl StudioApp {
     }
 
     pub(super) fn split_clip(&mut self, id: u32, step: u32) {
-        let Some(c) = self.p.audio_clip(id).cloned() else { return };
-        if step <= c.start || step >= c.start + c.len {
+        if !self.p.audio_clip(id).is_some_and(|c| step > c.start && step < c.start + c.len) {
             return;
         }
         self.snap();
+        self.dividir_audio(id, step);
+        self.msg = "Clip cortado: cada parte puede usar una toma distinta (comping).".into();
+        self.send();
+    }
+
+    /// Parte un clip de audio en dos en el paso `step` (sin punto de deshacer). false si no lo cruza.
+    pub(super) fn dividir_audio(&mut self, id: u32, step: u32) -> bool {
+        let Some(c) = self.p.audio_clip(id).cloned() else { return false };
+        if step <= c.start || step >= c.start + c.len {
+            return false;
+        }
         let ss = self.p.step_secs() as f32;
         let ratio = c.ratio(self.p.bpm);
         let nid = self.p.new_id();
@@ -3126,8 +3154,8 @@ impl StudioApp {
             x.fade_out = 0.0;
         }
         self.p.audio_clips.push(right);
-        self.msg = "Clip cortado: cada parte puede usar una toma distinta (comping).".into();
-        self.send();
+        self.cambios = true;
+        true
     }
 
     // ============================ automatización ============================

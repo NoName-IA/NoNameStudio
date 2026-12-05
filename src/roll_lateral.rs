@@ -270,6 +270,7 @@ impl StudioApp {
             self.midi_rec = !mr;
         }
         self.boton_partitura(ui, ancho, 28.0);
+        self.teclado_pc_boton(ui, ancho);
         let ti = self.wins.contains(&Win::Teclas);
         if ui.add(egui::Button::selectable(ti, "Teclas inteligentes").min_size(Vec2::new(ancho, 28.0))).on_hover_text("Toca notas de la escala y acordes con el teclado de la PC (Smart Chords)").clicked() {
             if ti {
