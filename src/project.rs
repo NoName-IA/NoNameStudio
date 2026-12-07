@@ -325,10 +325,13 @@ pub struct PistaP {
     /// grupo al que pertenece (0 = ninguno)
     #[serde(default)]
     pub grupo: u32,
+    /// color elegido para la pista (si no, el de su primer clip)
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
 }
 impl Default for PistaP {
     fn default() -> Self {
-        PistaP { mute: false, solo: false, vol: 1.0, pan: 0.0, grupo: 0 }
+        PistaP { mute: false, solo: false, vol: 1.0, pan: 0.0, grupo: 0, color: None }
     }
 }
 
@@ -608,6 +611,9 @@ pub struct Project {
     /// swing aplicado a corcheas en vez de semicorcheas
     #[serde(default)]
     pub swing8: bool,
+    /// bucle en pasos exactos (puesto libre, con el imán); si no hay, va por compases (loop_a/loop_b)
+    #[serde(default)]
+    pub loop_pasos: Option<(u32, u32)>,
     /// región de bucle/punch de la playlist (compases)
     #[serde(default)]
     pub loop_on: bool,
@@ -784,7 +790,22 @@ impl Project {
     }
     /// Región de bucle en pasos, si está activa y es válida.
     pub fn loop_steps(&self) -> Option<(u32, u32)> {
-        (self.loop_on && self.loop_b > self.loop_a).then(|| (self.loop_a * spb(), self.loop_b * spb()))
+        (self.loop_on && self.hay_bucle()).then(|| self.bucle())
+    }
+    /// Inicio y fin del bucle en pasos.
+    pub fn bucle(&self) -> (u32, u32) {
+        self.loop_pasos.filter(|(a, b)| b > a).unwrap_or((self.loop_a * spb(), self.loop_b * spb()))
+    }
+    pub fn hay_bucle(&self) -> bool {
+        let (a, b) = self.bucle();
+        b > a
+    }
+    /// Pone el bucle en pasos exactos (los compases quedan aproximados para lo que los lee).
+    pub fn poner_bucle(&mut self, a: u32, b: u32) {
+        let b = b.max(a + 1);
+        self.loop_pasos = Some((a, b));
+        self.loop_a = a / spb();
+        self.loop_b = b.div_ceil(spb()).max(self.loop_a + 1);
     }
     pub fn audio_clip(&self, id: u32) -> Option<&AudioClip> {
         self.audio_clips.iter().find(|c| c.id == id)
@@ -817,6 +838,7 @@ impl Project {
             scale: 1,
             swing8: false,
             loop_on: false,
+            loop_pasos: None,
             punch: false,
             loop_a: 0,
             loop_b: 4,
@@ -873,6 +895,7 @@ impl Project {
             scale: 1,
             swing8: false,
             loop_on: false,
+            loop_pasos: None,
             punch: false,
             loop_a: 0,
             loop_b: 4,

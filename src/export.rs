@@ -55,16 +55,23 @@ pub fn export_full(proj: &Project, bank: &Bank, dir: &Path, fmt: Format, opts: &
     if fmt == Format::Stems {
         let folder = dir.join(format!("{base} - stems"));
         std::fs::create_dir_all(&folder).map_err(|e| format!("No se pudo crear {}: {e}", folder.display()))?;
-        let chans: Vec<usize> = (0..proj.channels.len()).filter(|&i| proj.audible(&proj.channels[i])).collect();
-        let n = chans.len().max(1);
+        // como los stems de BandLab: un WAV por cada pista de la playlist que tiene algo y suena
+        let usada = |t: usize| proj.playlist.iter().any(|c| c.track as usize == t) || proj.audio_clips.iter().any(|c| c.track as usize == t) || proj.autos.iter().any(|c| c.track as usize == t);
+        let pistas: Vec<usize> = (0..proj.tracks.len()).filter(|&t| usada(t) && proj.pista_suena(t).is_some()).collect();
+        let n = pistas.len().max(1);
         let sub = AtomicU32::new(0);
         let mut secs = 0.0;
         let mut written = 0;
-        for (k, &i) in chans.iter().enumerate() {
+        for (k, &i) in pistas.iter().enumerate() {
             let mut q = proj.clone();
-            for (j, c) in q.channels.iter_mut().enumerate() {
-                c.solo = j == i;
-                c.mute = false;
+            q.pista_mut(i);
+            for (j, x) in q.pistas.iter_mut().enumerate() {
+                x.solo = j == i;
+            }
+            q.pista_mut(i).mute = false;
+            for g in q.grupos.iter_mut() {
+                g.solo = false;
+                g.mute = false;
             }
             let audio = render_song_with(&q, bank, sr as f32, &sub, cancel, &mut |e: &mut Engine| {
                 e.bypass_master = true;
@@ -78,7 +85,7 @@ pub fn export_full(proj: &Project, bank: &Bank, dir: &Path, fmt: Format, opts: &
                 continue;
             }
             secs = audio.len() as f32 / 2.0 / sr as f32;
-            let name = format!("{:02} - {}.wav", k + 1, safe_name(&proj.channels[i].name));
+            let name = format!("{:02} - {}.wav", i + 1, safe_name(&proj.tracks[i]));
             let bytes = firmar_wav(if opts.bits == 24 { wav24(&audio, sr) } else { wav_bytes(&audio.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect::<Vec<_>>(), sr) });
             std::fs::write(folder.join(&name), bytes).map_err(|e| format!("No se pudo escribir {name}: {e}"))?;
             written += 1;

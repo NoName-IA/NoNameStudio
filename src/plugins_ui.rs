@@ -505,8 +505,7 @@ impl StudioApp {
                 return;
             }
             "bucle" => {
-                self.p.loop_a = 2;
-                self.p.loop_b = 6;
+                self.p.poner_bucle(2 * spb(), 6 * spb());
                 self.p.loop_on = true;
                 return;
             }
@@ -606,8 +605,7 @@ impl StudioApp {
             }
             "loop" => {
                 self.p.loop_on = true;
-                self.p.loop_a = 2;
-                self.p.loop_b = 4;
+                self.p.poner_bucle(2 * spb(), 4 * spb());
                 self.send();
                 return;
             }

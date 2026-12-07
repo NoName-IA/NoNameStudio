@@ -294,6 +294,22 @@ impl StudioApp {
                                         self.pegar_en(track, step);
                                         cerrar = true;
                                     }
+                                    if boton(ui, "Importar audio aquí…") {
+                                        if self.plat.mobile {
+                                            self.importar_en = Some(track);
+                                            self.elegir_audio = Some(None);
+                                        } else if let Some(p) = self.pick_audio() {
+                                            self.import_to_playlist(&p, track, step);
+                                        }
+                                        cerrar = true;
+                                    }
+                                    let grabando = self.rec_track.is_some() || self.rec.is_some();
+                                    if !grabando && boton(ui, "Grabar aquí") {
+                                        self.elegir_pista(track);
+                                        self.play_from = step;
+                                        self.rec_track_start();
+                                        cerrar = true;
+                                    }
                                     if boton(ui, &format!("Poner «{}» aquí", self.cur_pat().name)) {
                                         self.snap();
                                         let pat = self.sel_pat;
@@ -302,6 +318,17 @@ impl StudioApp {
                                         self.send();
                                         cerrar = true;
                                     }
+                                    // tamaño de la cuadrícula (a qué se pegan los clips al moverlos o estirarlos)
+                                    ui.separator();
+                                    ui.label(RichText::new("Cuadrícula").small().color(DIM));
+                                    ui.horizontal(|ui| {
+                                        for (v, n) in [(0, "Imán"), (spb(), "Compás"), (spt(), "Tiempo"), (1, "1/16")] {
+                                            if ui.add(egui::Button::selectable(self.snap_steps == v, n).min_size(Vec2::new(62.0, 28.0))).clicked() {
+                                                self.snap_steps = v;
+                                                cerrar = true;
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         });

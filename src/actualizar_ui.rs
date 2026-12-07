@@ -59,7 +59,7 @@ fn salida(t: f32) -> f32 {
 
 /// Anillo de progreso animado: el arco crece con el avance y un brillo le da la vuelta; en el centro,
 /// una flecha que baja (descargando). `hecho` = terminado: el anillo se cierra y aparece un visto.
-fn anillo(p: &egui::Painter, c: Pos2, r: f32, avance: f32, tiempo: f64, hecho: bool) {
+pub(super) fn anillo(p: &egui::Painter, c: Pos2, r: f32, avance: f32, tiempo: f64, hecho: bool) {
     use std::f32::consts::{FRAC_PI_2, TAU};
     let grueso = (r * 0.16).max(2.0);
     p.circle_stroke(c, r, Stroke::new(grueso, Color32::from_gray(48)));

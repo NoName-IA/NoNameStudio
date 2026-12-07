@@ -60,6 +60,8 @@ mod acerca_ui;
 mod novedades_ui;
 #[path = "actualizar_ui.rs"]
 mod actualizar_ui;
+#[path = "carga_ui.rs"]
+mod carga_ui;
 use actualizar_ui::Actualiz;
 #[path = "instrumentos_ui.rs"]
 mod instrumentos_ui;
@@ -259,6 +261,8 @@ pub struct StudioApp {
     play_from: u32,
     /// paso donde se pausó (de la canción o del patrón), para seguir desde ahí
     pausa: Option<u32>,
+    /// clips de la última grabación y dónde empezó: si se borran, el cabezal vuelve ahí
+    ultima_toma: Option<(Vec<u32>, u32)>,
     #[cfg(not(target_os = "android"))]
     midi_conn: Option<crate::midi::input::Conn>,
     midi_tx: mpsc::Sender<crate::midi::Live>,
@@ -386,6 +390,8 @@ pub struct StudioApp {
     entradas_t: Option<Instant>,
     /// selector de audio del teléfono abierto (None dentro = lista de lugares)
     elegir_audio: Option<Option<PathBuf>>,
+    /// pista donde va el próximo audio importado desde el selector del teléfono (menú de la pista)
+    importar_en: Option<u32>,
     /// el audio elegido en el selector del teléfono va al Channel Rack (pad nuevo) y no a la playlist
     elegir_al_rack: bool,
     /// el selector del teléfono elige una carpeta para usarla como kit de los Pads
@@ -416,6 +422,8 @@ pub struct StudioApp {
     retune_cargando: Option<u32>,
     /// «Proyecto completo» (Exportar) en curso: resultado, audios hechos y total
     compartiendo: Option<(mpsc::Receiver<String>, Arc<AtomicU32>, usize)>,
+    /// tarjeta de carga al exportar (anillo con porcentaje y «¡Listo!»)
+    carga: Option<carga_ui::Carga>,
     /// proyecto abierto que trae audio: se pone cuando el audio ya está en su lugar
     abriendo: Option<(mpsc::Receiver<Result<usize, String>>, Project, PathBuf)>,
     /// sonidos parecidos a un clip: (clip, resultados, buscando)
@@ -619,13 +627,14 @@ impl StudioApp {
             wave_peaks: Default::default(),
             left_tab: 0,
             browser: Browser::default(),
-            snap_steps: 4,
+            snap_steps: 0,
             pl_drag: None,
             pl_menu: None,
             pl_org: Pos2::ZERO,
             pl_rect: None,
             play_from: 0,
             pausa: None,
+            ultima_toma: None,
             #[cfg(not(target_os = "android"))]
             midi_conn: None,
             midi_tx,
@@ -709,6 +718,7 @@ impl StudioApp {
             entradas: vec![],
             entradas_t: None,
             elegir_audio: None,
+            importar_en: None,
             elegir_al_rack: false,
             elegir_kit_dir: false,
             exportado: None,
@@ -725,6 +735,7 @@ impl StudioApp {
             retune: None,
             retune_cargando: None,
             compartiendo: None,
+            carga: None,
             abriendo: None,
             similares: None,
             menu_pista_nueva: None,
@@ -834,6 +845,7 @@ impl StudioApp {
                 self.plugins_reload_all();
                 self.proj_path = None;
                 self.cambios = false;
+                self.ultima_toma = None;
                 self.msg = "Proyecto nuevo.".into();
             }
             Pend::Abrir => self.open_project_dialog(),
@@ -883,6 +895,7 @@ impl StudioApp {
                 Some(p) if !p.patterns.is_empty() && !p.channels.is_empty() => {
                     let archivo = std::fs::read_to_string(self.plat.data_dir.join("recuperacion_ruta.txt")).unwrap_or_default();
                     self.hist.clear();
+                    self.ultima_toma = None;
                     self.p = p;
                     self.fix_selection();
                     self.send();
@@ -1295,8 +1308,11 @@ impl StudioApp {
         if let Some((rx, hechos, total)) = &self.compartiendo {
             match rx.try_recv() {
                 Ok(m) => {
+                    let ok = !m.starts_with("No se pudo");
+                    let detalle = if ok { format!("{} (completo).nns", export::safe_name(&self.p.name)) } else { m.clone() };
                     self.msg = m;
                     self.compartiendo = None;
+                    self.carga_terminada("Exportando el proyecto completo", ok, detalle);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.msg = format!("Preparando el proyecto completo ({} de {total} audios)…", hechos.load(Ordering::Relaxed));
@@ -1371,6 +1387,7 @@ impl StudioApp {
         // otro archivo: el historial del proyecto anterior no se puede deshacer sobre este
         // (si no, Guardar escribiría el proyecto viejo encima del archivo recién abierto)
         self.hist.clear();
+        self.ultima_toma = None;
         self.p = p;
         self.fix_selection();
         self.send();
@@ -1392,6 +1409,29 @@ impl StudioApp {
         };
     }
     fn start_export(&mut self, fmt: Format) {
+        let p = self.p.clone();
+        self.start_export_de(fmt, p);
+    }
+    /// Exporta solo una pista de la playlist (con sus efectos) como WAV.
+    pub(super) fn exportar_pista(&mut self, t: u32) {
+        let mut p = self.p.clone();
+        for i in 0..p.tracks.len() {
+            let x = p.pista_mut(i);
+            x.solo = i == t as usize;
+            if i == t as usize {
+                x.mute = false;
+            }
+        }
+        for g in p.grupos.iter_mut() {
+            g.solo = false;
+            g.mute = false;
+        }
+        let nombre = p.tracks.get(t as usize).cloned().unwrap_or_default();
+        p.name = format!("{} - {}", p.name, nombre);
+        self.start_export_de(Format::Wav, p);
+        self.msg = format!("Exportando la pista «{nombre}»…");
+    }
+    fn start_export_de(&mut self, fmt: Format, p: Project) {
         if self.job.is_some() {
             return;
         }
@@ -1403,12 +1443,12 @@ impl StudioApp {
         crate::media::ensure(&self.p, &self.plat.data_dir, &mut bank.files);
         let mut setup = self.export_setup();
         let dir = self.plat.audio_dir.clone().unwrap_or_else(|| self.plat.export_dir.clone());
-        let (p, dir, pr, ca) = (self.p.clone(), dir, progress.clone(), cancel.clone());
+        let (dir, pr, ca) = (dir, progress.clone(), cancel.clone());
         let opts = export::Opts { sr: self.settings.sr_export, kbps: self.settings.mp3_kbps, bits: self.settings.wav_bits, norm: self.settings.normalizar };
         std::thread::spawn(move || {
             let _ = tx.send(export::export_full(&p, &bank, &dir, fmt, &opts, &pr, &ca, &mut setup));
         });
-        self.msg = if fmt == Format::Stems { format!("Renderizando stems ({} canales)…", self.p.channels.len()) } else { format!("Renderizando canción ({} compases)…", self.p.song_bars()) };
+        self.msg = if fmt == Format::Stems { format!("Renderizando stems ({} pistas)…", self.p.tracks.len()) } else { format!("Renderizando canción ({} compases)…", self.p.song_bars()) };
         self.job = Some(ExportJob { progress, cancel, rx, fmt, started: Instant::now() });
     }
     fn poll_export(&mut self) {
@@ -1435,9 +1475,19 @@ impl StudioApp {
                         }
                     }
                 }
+                // la tarjeta de carga termina con el visto (o la cruz); si se canceló, se va
+                let fin = match &r {
+                    Ok(d) => Some((true, d.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
+                    Err(e) if e.contains("cancelada") => None,
+                    Err(e) => Some((false, e.clone())),
+                };
+                match fin {
+                    Some((ok, detalle)) => self.carga_terminada("", ok, detalle),
+                    None => self.carga = None,
+                }
                 let movil = self.plat.mobile;
                 self.msg = match r {
-                    Ok(d) if fmt == Format::Stems => format!("Stems exportados: {} archivos en {} · {:.1} s", d.files, d.path.display(), secs),
+                    Ok(d) if fmt == Format::Stems => format!("Stems exportados: {} pistas en {} · {:.1} s", d.files, d.path.display(), secs),
                     Ok(d) if movil => format!("Canción guardada en Música/NoName Studio: {} · {:.1} LUFS", d.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), d.lufs),
                     Ok(d) => format!("Exportado: {} · {:.1} s · {:.1} LUFS · pico {:.1} dBFS · {:.1} s", d.path.display(), d.secs, d.lufs, d.peak_db, secs),
                     Err(e) => format!("Error al exportar: {e}"),
@@ -1692,11 +1742,43 @@ impl StudioApp {
         }
         // LCD
         // parado, marca donde arrancará el play (en pausa, donde quedó)
-        let s = if playing { self.status.pos().max(0.0) as u64 } else if self.song_mode { self.play_from as u64 } else { self.pausa.unwrap_or(0) as u64 };
-        let (cb, tb) = (spb() as u64, spt() as u64);
-        let lcd = format!("{:03}:{}:{:02}", s / cb + 1, (s % cb) / tb + 1, s % tb + 1);
-        Frame::new().fill(Color32::from_gray(12)).corner_radius(5).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-            ui.label(RichText::new(lcd).monospace().size(16.0).color(ACCENT2));
+        let pos = if playing { self.status.pos().max(0.0) } else if self.song_mode { self.play_from as f64 } else { self.pausa.unwrap_or(0) as f64 };
+        let lcd = if self.settings.reloj_compases {
+            let s = pos as u64;
+            let (cb, tb) = (spb() as u64, spt() as u64);
+            format!("{:03}:{}:{:02}", s / cb + 1, (s % cb) / tb + 1, s % tb + 1)
+        } else {
+            // minutos, segundos y décimas (como en BandLab): 02:15.4
+            let d = (pos * self.p.step_secs() * 10.0) as u64;
+            format!("{:02}:{:02}.{}", d / 600, d / 10 % 60, d % 10)
+        };
+        let r = Frame::new()
+            .fill(Color32::from_gray(12))
+            .corner_radius(5)
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                // ancho fijo: al cambiar de modo la barra no salta
+                ui.add_sized([82.0, 20.0], egui::Label::new(RichText::new(lcd).monospace().size(16.0).color(ACCENT2)).selectable(false));
+            })
+            .response
+            .interact(Sense::click());
+        if r.hovered() {
+            ui.painter().rect_stroke(r.rect, 5, Stroke::new(1.0, ACCENT2.gamma_multiply(0.4)), StrokeKind::Inside);
+        }
+        let r = r.on_hover_text("Tócalo para ver el tiempo en minutos y segundos o en compases y tiempos");
+        egui::Popup::menu(&r).show(|ui| {
+            let mut cambio = None;
+            if ui.selectable_label(!self.settings.reloj_compases, "Minutos y segundos").clicked() {
+                cambio = Some(false);
+            }
+            if ui.selectable_label(self.settings.reloj_compases, "Compases y tiempos").clicked() {
+                cambio = Some(true);
+            }
+            if let Some(c) = cambio {
+                self.settings.reloj_compases = c;
+                self.save_settings();
+                ui.close();
+            }
         });
         if con_rotulos {
             ui.label(RichText::new("TEMPO").small().color(DIM));
@@ -1895,6 +1977,25 @@ impl StudioApp {
                 }
             });
         });
+        ui.add_space(6.0);
+        titulo(ui, "Empezar antes de grabar");
+        Frame::new().fill(PANEL2).corner_radius(99).inner_margin(Margin::same(3)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let w = (ui.available_width() - 9.0) / 4.0;
+                for (v, n) in [(0u8, "No"), (2, "2 s"), (4, "4 s"), (8, "8 s")] {
+                    let sel = self.settings.preroll == v;
+                    let b = egui::Button::new(RichText::new(n).color(if sel { Color32::from_gray(15) } else { DIM }))
+                        .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
+                        .corner_radius(99)
+                        .min_size(Vec2::new(w, 30.0));
+                    if ui.add(b).on_hover_text("La canción suena desde un poco antes del cabezal para que entres a tiempo; la toma empieza justo en el cabezal. Con esto no hace falta la precuenta.").clicked() {
+                        self.settings.preroll = v;
+                        guardar = true;
+                    }
+                }
+            });
+        });
         // ---------- más
         ui.add_space(6.0);
         ui.collapsing("Más opciones", |ui| {
@@ -1915,14 +2016,10 @@ impl StudioApp {
     }
 
     fn barra_der(&mut self, ui: &mut Ui, holgado: bool, compact: bool) {
-        let exporting = self.job.as_ref().map(|j| (j.progress.load(Ordering::Relaxed), j.fmt));
-        match exporting {
-            Some((pr, f)) => {
-                let label = format!("Exportando {}%{}", pr / 10, match f { Format::Wav => " (WAV)", Format::Stems => " (pistas)", _ => "" });
-                let b = egui::Button::new(RichText::new(label).strong().color(Color32::from_gray(21))).fill(ACCENT).min_size(Vec2::new(124.0, 30.0));
-                let r = ui.add_enabled(false, b);
-                self.tut_mark("export", r.rect);
-            }
+        let tam = if compact { Vec2::new(96.0, 32.0) } else if holgado { Vec2::new(124.0, 34.0) } else { Vec2::new(106.0, 34.0) };
+        // exportando (o recién terminado): la animación va ahí mismo, en el botón
+        match self.boton_carga(ui, tam) {
+            Some(r) => self.tut_mark("export", r.rect),
             None => {
                 // botón de metal líquido; el clic abre las opciones de exportar
                 let r = boton_metal(ui, "Exportar", if compact { Vec2::new(96.0, 32.0) } else if holgado { Vec2::new(124.0, 34.0) } else { Vec2::new(106.0, 34.0) });
@@ -2105,7 +2202,7 @@ impl StudioApp {
             ui.close();
             self.start_export(Format::Wav);
         }
-        if opcion(ui, "Pistas separadas", "Un WAV por cada canal, para mezclar en otro programa.") {
+        if opcion(ui, "Descargar stems", "Un WAV por cada pista de la playlist (con sus efectos), en una carpeta. Para mezclar en otro programa.") {
             ui.close();
             self.start_export(Format::Stems);
         }
@@ -3842,18 +3939,32 @@ barras", FontId::proportional(9.0), Color32::from_gray(90));
 
 impl eframe::App for StudioApp {
     /// Prueba: NN_CLICS="x,y@segundos;x,y@segundos" hace clics de mentira (sin mover el mouse real) en
-    /// esos puntos de la ventana cuando pasan esos segundos desde que abrió la app.
+    /// esos puntos de la ventana cuando pasan esos segundos desde que abrió la app. «r» delante
+    /// (r300,200@5) es clic derecho; «x,y>x2,y2@s» arrastra de un punto al otro.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         use std::sync::{Mutex, OnceLock};
-        static CLICS: OnceLock<Option<Mutex<(Instant, Vec<(Pos2, f64)>, usize, u8)>>> = OnceLock::new();
+        type Clic = (Pos2, f64, bool, Pos2);
+        static CLICS: OnceLock<Option<Mutex<(Instant, Vec<Clic>, usize, u8)>>> = OnceLock::new();
         let Some(m) = CLICS.get_or_init(|| {
             let t = std::env::var("NN_CLICS").ok()?;
             let v = t
                 .split(';')
                 .filter_map(|c| {
                     let (p, s) = c.split_once('@')?;
-                    let (x, y) = p.split_once(',')?;
-                    Some((Pos2::new(x.trim().parse().ok()?, y.trim().parse().ok()?), s.trim().parse().ok()?))
+                    let p = p.trim();
+                    let (der, p) = match p.strip_prefix('r') {
+                        Some(r) => (true, r),
+                        None => (false, p),
+                    };
+                    let punto = |q: &str| -> Option<Pos2> {
+                        let (x, y) = q.split_once(',')?;
+                        Some(Pos2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+                    };
+                    let (a, b) = match p.split_once('>') {
+                        Some((a, b)) => (punto(a)?, punto(b)?),
+                        None => (punto(p)?, punto(p)?),
+                    };
+                    Some((a, s.trim().parse().ok()?, der, b))
                 })
                 .collect();
             Some(Mutex::new((Instant::now(), v, 0, 0)))
@@ -3862,7 +3973,7 @@ impl eframe::App for StudioApp {
         };
         let Ok(mut g) = m.lock() else { return };
         let (t0, lista, i, paso) = &mut *g;
-        let Some(&(pos, s)) = lista.get(*i) else { return };
+        let Some(&(pos, s, der, hasta)) = lista.get(*i) else { return };
         // la app se queda quieta sin eventos: un hilo la despierta mientras falten clics
         static DESPERTAR: std::sync::Once = std::sync::Once::new();
         DESPERTAR.call_once(|| {
@@ -3875,15 +3986,17 @@ impl eframe::App for StudioApp {
         if t0.elapsed().as_secs_f64() < s {
             return;
         }
-        // un paso por cuadro: llegar, apretar y soltar
+        // un paso por cuadro: llegar, apretar, ir hasta el destino (si es arrastre) y soltar
+        let boton = if der { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
         let ev = match *paso {
             0 => egui::Event::PointerMoved(pos),
-            1 => egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
-            _ => egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            1 => egui::Event::PointerButton { pos, button: boton, pressed: true, modifiers: Default::default() },
+            2..=9 => egui::Event::PointerMoved(pos + (hasta - pos) * ((*paso - 1) as f32 / 8.0)),
+            _ => egui::Event::PointerButton { pos: hasta, button: boton, pressed: false, modifiers: Default::default() },
         };
         raw.events.push(ev);
         *paso += 1;
-        if *paso > 2 {
+        if *paso > 10 {
             *paso = 0;
             *i += 1;
         }
@@ -3896,6 +4009,7 @@ impl eframe::App for StudioApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
         self.poll_export();
+        self.vigilar_toma();
         self.compartir_paso(&ctx);
         self.actualizacion_paso();
         self.poll_tune();
@@ -4152,6 +4266,7 @@ impl eframe::App for StudioApp {
         self.menu_nueva_pista(&ctx);
         self.prueba_animaciones(&ctx);
         self.aviso_exportado(&ctx);
+        self.tarjeta_carga(&ctx);
         self.ventana_renombrar(&ctx);
         self.dialogo_guardar(&ctx);
         self.dialogo_rescate(&ctx);

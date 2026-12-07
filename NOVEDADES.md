@@ -6,6 +6,38 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.12
+
+### Imán (como en BandLab)
+- La rejilla de la playlist tiene «Imán» (viene puesto): mueves clips, bordes, el cabezal y el bucle libres, y cuando pasan cerca de un compás, un tiempo, el borde de otro clip, el cabezal o el bucle se pegan solos. «Compás», «Tiempo» y «1/16» siguen ahí si quieres todo en cuadrícula.
+- El bucle ya no va solo por compases: puede empezar y terminar en cualquier punto.
+
+### Grabar
+- Al terminar de grabar, el cabezal vuelve a donde empezaste. Si borras esa toma, también vuelve ahí, listo para grabar de nuevo.
+
+### Exportar
+- «Descargar stems»: un WAV por cada pista de la playlist (con sus efectos), en una carpeta, como en BandLab.
+- Al exportar en cualquier formato, el botón Exportar se llena con el avance, un anillito gira y muestra el porcentaje; al terminar aparece un visto con «¡Listo!». Mientras exporta, clic en el botón para cancelar.
+
+## 1.3.11
+
+### Grabar
+- Al grabar, la canción arranca 4 segundos antes del cabezal para que entres a tiempo; la toma empieza justo en el cabezal. Se cambia en el menú del metrónomo: «Empezar antes de grabar» (No, 2 s, 4 s u 8 s). Con esto ya no suena la precuenta.
+- La toma va a la pista que tengas elegida en la playlist (clic en su cabecera o en su carril).
+
+### Playlist (como en BandLab)
+- Al pasar por el borde de un clip el cursor cambia: arrastra el borde para acortarlo o alargarlo. El audio se alarga solo hasta donde termina su archivo.
+- Agarra la flechita de la esquina de arriba a la derecha de un clip de audio y arrástrala: el sonido se repite hacia la derecha (la última vuelta puede quedar cortada).
+- Clic derecho en un clip: «Bucle en este clip».
+- Clic derecho en un lugar vacío de una pista: pegar, importar audio aquí, grabar aquí, poner el patrón y el tamaño de la cuadrícula.
+- Clic derecho en una pista: copiar, cortar y pegar la pista, elegir su color, grabar en esta pista, importar audio aquí y exportar la pista como audio (WAV).
+
+## 1.3.10
+
+### Reloj de la canción
+- El visor de arriba ahora dice los minutos y segundos que van sonando (02:15.4), como en BandLab.
+- Tócalo para elegir entre «Minutos y segundos» y «Compases y tiempos» (el modo de antes). La app recuerda tu elección.
+
 ## 1.3.9
 
 ### Separar y recrear una canción

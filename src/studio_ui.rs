@@ -68,6 +68,12 @@ pub(super) struct Settings {
     pub metro_sonido: u8,
     pub metro_acento: bool,
     pub metro_sub: u8,
+    /// segundos que la canción arranca antes del punto de grabación, para entrar a tiempo (0 = no)
+    #[serde(default = "preroll_def")]
+    pub preroll: u8,
+    /// el visor de arriba muestra compases y tiempos en vez de minutos y segundos
+    #[serde(default)]
+    pub reloj_compases: bool,
     /// compases de precuenta antes de grabar (0 = sin precuenta)
     pub precuenta: u8,
     /// paneo y reverberación de la voz que te escuchas; ajustes avanzados de NN Tune a la vista
@@ -178,6 +184,8 @@ impl Default for Settings {
             metro_sonido: 0,
             metro_acento: true,
             metro_sub: 0,
+            reloj_compases: false,
+            preroll: preroll_def(),
             precuenta: 1,
             pan_escucha: 0.0,
             reverb_escucha: 0.0,
@@ -246,6 +254,9 @@ pub(super) enum PlDrag {
     Move { kind: Kind, id: u32, s0: i32, tr0: i32, start: u32, track: u32, moved: bool },
     Right { kind: Kind, id: u32 },
     Left { id: u32, start: u32, len: u32, off: f32 },
+    /// esquina de arriba a la derecha de un clip de audio: repetirlo hacia la derecha (como el bucle de
+    /// BandLab); `copias` son los clips que ya se agregaron en este arrastre
+    Repetir { id: u32, copias: Vec<u32> },
     Loop { a: u32 },
     /// bucle ya marcado: moverlo (0), borde izquierdo (1) o derecho (2); `x0`: compás donde se agarró
     LoopMod { modo: u8, a0: u32, b0: u32, x0: f32 },
@@ -253,6 +264,57 @@ pub(super) enum PlDrag {
     Grupo { orig: Vec<(Kind, usize, u32, u32)>, s0: i32, tr0: i32, hay_pat: bool, moved: bool },
     /// recuadro de selección: esquina donde empezó (relativa al lienzo) y lo que ya estaba elegido (con Ctrl)
     Caja { a: Vec2, base: Vec<(Kind, usize)> },
+}
+
+/// Imán de la playlist: lo arrastrado se mueve libre y se pega a lo que tiene cerca.
+pub(super) struct Iman {
+    /// bordes de otros clips, cabezal y bucle (en pasos)
+    puntos: Vec<u32>,
+    /// distancia (en pasos) a la que algo atrae
+    umbral: f32,
+    /// pasos de un tiempo (0 = con este zoom los tiempos no atraen) y de un compás
+    tiempo: f32,
+    compas: f32,
+}
+
+impl Iman {
+    /// Lo más cercano que atrae a `paso` (distancia, paso), si hay algo a menos del umbral.
+    pub fn cerca(&self, paso: f32) -> Option<(f32, u32)> {
+        let mut mejor: Option<(f32, u32)> = None;
+        let mut probar = |c: f32| {
+            if c < 0.0 {
+                return;
+            }
+            let d = (c - paso).abs();
+            if d <= self.umbral && mejor.is_none_or(|m| d < m.0) {
+                mejor = Some((d, c.round() as u32));
+            }
+        };
+        // los bordes de clips, el cabezal y el bucle ganan a la cuadrícula si están igual de cerca
+        for &p in &self.puntos {
+            probar(p as f32);
+        }
+        probar((paso / self.compas).round() * self.compas);
+        if self.tiempo > 0.0 {
+            probar((paso / self.tiempo).round() * self.tiempo);
+        }
+        mejor
+    }
+    /// Un punto (cabezal, borde): pegado si hay algo cerca, si no donde cae.
+    pub fn punto(&self, paso: f32) -> u32 {
+        self.cerca(paso).map(|c| c.1).unwrap_or(paso.round().max(0.0) as u32)
+    }
+    /// Algo con largo (clip, bucle): se pega por el principio o por el final, lo que esté más cerca.
+    pub fn tramo(&self, inicio: f32, largo: u32) -> u32 {
+        let a = self.cerca(inicio);
+        let b = self.cerca(inicio + largo as f32).filter(|b| b.1 >= largo);
+        match (a, b) {
+            (Some(a), Some(b)) if b.0 < a.0 => b.1 - largo,
+            (Some(a), _) => a.1,
+            (None, Some(b)) => b.1 - largo,
+            _ => inicio.round().max(0.0) as u32,
+        }
+    }
 }
 
 pub(super) struct PlMenu {
@@ -406,6 +468,9 @@ fn intensidad_ruido_def() -> f32 {
     0.7
 }
 
+fn preroll_def() -> u8 {
+    4
+}
 fn si() -> bool {
     true
 }
@@ -805,7 +870,7 @@ impl StudioApp {
             if self.elegir_al_rack {
                 self.import_to_rack(&p);
             } else {
-                let t = self.free_track(self.play_from, 16);
+                let t = self.importar_en.take().unwrap_or_else(|| self.free_track(self.play_from, 16));
                 self.import_to_playlist(&p, t, self.play_from);
             }
             cerrar = true;
@@ -1028,6 +1093,51 @@ impl StudioApp {
     // ============================ playlist ============================
 
     /// (paso, pista) bajo una posición de pantalla de la playlist.
+    /// Imán con lo que atrae ahora. `fuera`: lo que se está arrastrando (no se atrae a sí mismo).
+    pub(super) fn iman(&self, spx: f32, fuera: &[(Kind, u32)], con_bucle: bool, con_cabezal: bool) -> Iman {
+        let mut puntos = vec![];
+        if con_cabezal {
+            puntos.push(self.play_from);
+        }
+        if con_bucle && self.p.hay_bucle() {
+            let (a, b) = self.p.bucle();
+            puntos.extend([a, b]);
+        }
+        for c in &self.p.audio_clips {
+            if !fuera.contains(&(Kind::Audio, c.id)) {
+                puntos.extend([c.start, c.start + c.len]);
+            }
+        }
+        for c in &self.p.autos {
+            if !fuera.contains(&(Kind::Auto, c.id)) {
+                puntos.extend([c.start, c.start + c.len]);
+            }
+        }
+        for (i, c) in self.p.playlist.iter().enumerate() {
+            if !fuera.contains(&(Kind::Pat, i as u32)) {
+                if let Some(p) = self.p.pattern(c.pat) {
+                    puntos.extend([c.inicio(), c.inicio() + p.bars * spb()]);
+                }
+            }
+        }
+        let spx = spx.max(0.01);
+        let umbral = if self.plat.mobile { 16.0 } else { 10.0 } / spx;
+        Iman { puntos, umbral, tiempo: if spt() as f32 * spx >= 14.0 { spt() as f32 } else { 0.0 }, compas: spb() as f32 }
+    }
+
+    /// Lo que se está arrastrando en la playlist (los patrones van por su índice) y si el bucle atrae.
+    fn arrastrados(&self) -> (Vec<(Kind, u32)>, bool) {
+        match &self.pl_drag {
+            Some(PlDrag::Pat { idx, .. }) => (vec![(Kind::Pat, *idx as u32)], true),
+            Some(PlDrag::Move { kind, id, .. }) | Some(PlDrag::Right { kind, id }) => (vec![(*kind, *id)], true),
+            Some(PlDrag::Left { id, .. }) => (vec![(Kind::Audio, *id)], true),
+            Some(PlDrag::Repetir { id, copias }) => (std::iter::once(*id).chain(copias.iter().copied()).map(|i| (Kind::Audio, i)).collect(), true),
+            Some(PlDrag::Grupo { orig, .. }) => (orig.iter().map(|&(k, i, _, _)| (k, if k == Kind::Pat { i as u32 } else { self.id_de_clip(k, i) })).collect(), true),
+            Some(PlDrag::Loop { .. }) | Some(PlDrag::LoopMod { .. }) => (vec![], false),
+            _ => (vec![], true),
+        }
+    }
+
     pub(super) fn pl_cell(&self, p: Pos2) -> (u32, u32) {
         let org = self.pl_org;
         let step = (((p.x - org.x) / self.pl_bw * spb() as f32).max(0.0)) as u32;
@@ -1123,8 +1233,7 @@ impl StudioApp {
         }
         if cambio {
             self.snap();
-            self.p.loop_a = a;
-            self.p.loop_b = b.max(a + 1);
+            self.p.poner_bucle(a * spb(), b.max(a + 1) * spb());
             self.p.loop_on = on;
             self.send();
         }
@@ -1138,11 +1247,16 @@ impl StudioApp {
             ui.add_space(6.0);
             ui.label(RichText::new("Playlist").strong());
             ui.label(RichText::new("REJILLA").small().color(DIM));
-            let names = [(spb(), "Compás"), (spt(), "Tiempo"), (1, "1/16")];
+            let names = [(0, "Imán"), (spb(), "Compás"), (spt(), "Tiempo"), (1, "1/16")];
             let cur = names.iter().find(|n| n.0 == self.snap_steps).map(|n| n.1).unwrap_or("…");
             egui::ComboBox::from_id_salt("snap").width(70.0).selected_text(cur).show_ui(ui, |ui| {
                 for (v, n) in names {
-                    ui.selectable_value(&mut self.snap_steps, v, n);
+                    let ayuda = match v {
+                        0 => "Mueves libre; cerca de un compás, un tiempo, el borde de otro clip, el cabezal o el bucle se pega solo (como en BandLab)",
+                        1 => "Todo se mueve de a semicorchea",
+                        _ => "Todo se pega a esta cuadrícula",
+                    };
+                    ui.selectable_value(&mut self.snap_steps, v, n).on_hover_text(ayuda);
                 }
             });
             let mut lp = self.p.loop_on;
@@ -1151,11 +1265,10 @@ impl StudioApp {
                 self.snap();
                 lp = !lp;
                 self.p.loop_on = lp;
-                if lp && self.p.loop_b <= self.p.loop_a {
+                if lp && !self.p.hay_bucle() {
                     // sin región marcada: un bucle de 4 compases desde el cabezal
                     let a = self.play_from / spb();
-                    self.p.loop_a = a;
-                    self.p.loop_b = a + 4;
+                    self.p.poner_bucle(a * spb(), (a + 4) * spb());
                 }
                 self.send();
             }
@@ -1298,7 +1411,10 @@ impl StudioApp {
             hp.vline(hr.right() - 0.5, hr.y_range(), Stroke::new(1.0, Color32::from_gray(15)));
             // color de la pista: el de su primer clip
             let tiene_audio = self.p.audio_clips.iter().any(|c| c.track as usize == t);
-            let col = self.p.playlist.iter().find(|c| c.track as usize == t).and_then(|c| self.p.pattern(c.pat)).map(|p| c32(p.color)).unwrap_or(if tiene_audio { ACCENT } else { Color32::from_gray(76) });
+            let col = match self.p.pista(t).color {
+                Some(c) => Color32::from_rgb(c[0], c[1], c[2]),
+                None => self.p.playlist.iter().find(|c| c.track as usize == t).and_then(|c| self.p.pattern(c.pat)).map(|p| c32(p.color)).unwrap_or(if tiene_audio { ACCENT } else { Color32::from_gray(76) }),
+            };
             hp.rect_filled(Rect::from_min_size(hr.min, Vec2::new(3.0, TH)), 0, if suena { col } else { col.gamma_multiply(0.4) });
             if let Some(g) = &grupo {
                 // pista en un grupo: franja del color del grupo y su nombre chiquito abajo
@@ -1505,9 +1621,9 @@ impl StudioApp {
             painter.hline(rect.left()..=rect.right(), r.bottom() - 0.5, Stroke::new(1.0, Color32::from_gray(20)));
         }
         // región de bucle / punch (tinte en los carriles; la barra va en la regla)
-        if self.p.loop_b > self.p.loop_a && (self.p.loop_on || self.p.punch) {
-            let x0 = org.x + self.p.loop_a as f32 * bw;
-            let x1 = org.x + self.p.loop_b as f32 * bw;
+        if self.p.hay_bucle() && (self.p.loop_on || self.p.punch) {
+            let x0 = org.x + self.p.bucle().0 as f32 * spx;
+            let x1 = org.x + self.p.bucle().1 as f32 * spx;
             let col = if self.p.punch { Color32::from_rgb(200, 70, 70) } else { ACCENT };
             painter.rect_filled(Rect::from_min_max(Pos2::new(x0, org.y), Pos2::new(x1, rect.bottom())), 0, col.gamma_multiply(0.06));
         }
@@ -1633,13 +1749,27 @@ impl StudioApp {
         let dibujar_audio = |painter: &egui::Painter, cl: &AudioClip, t: f32| {
             let r = levantar(painter, suave(egui::Id::new(("clip_audio", cl.id)), step_rect(cl.track, cl.start, cl.len).translate(desfase(Kind::Audio, cl.id))), t);
             let chn = self.p.channel(cl.ch);
-            // como en BandLab: cuerpo azul, banda con el nombre y onda celeste llena
-            let cuerpo = Color32::from_rgb(30, 86, 172);
-            let onda = Color32::from_rgb(88, 164, 255);
+            // como en BandLab: cuerpo azul, banda con el nombre y onda celeste llena (o del color de la pista)
+            let tono = self.p.pista(cl.track as usize).color.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
+            let (cuerpo, onda, banda_c, borde, linea) = match tono {
+                Some(c) => (lerp_col(c, Color32::BLACK, 0.55), lerp_col(c, Color32::WHITE, 0.25), lerp_col(c, Color32::BLACK, 0.65), c, lerp_col(c, Color32::BLACK, 0.3)),
+                None => (Color32::from_rgb(30, 86, 172), Color32::from_rgb(88, 164, 255), Color32::from_rgb(25, 72, 146), Color32::from_rgb(64, 132, 236), Color32::from_rgb(52, 118, 214)),
+            };
             painter.rect_filled(r, 4, cuerpo);
             let banda = Rect::from_min_size(r.min, Vec2::new(r.width(), 16.0));
-            painter.rect_filled(banda, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, Color32::from_rgb(25, 72, 146));
-            painter.rect_stroke(r, 4, Stroke::new(1.0, Color32::from_rgb(64, 132, 236)), StrokeKind::Inside);
+            painter.rect_filled(banda, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, banda_c);
+            painter.rect_stroke(r, 4, Stroke::new(1.0, borde), StrokeKind::Inside);
+            // esquina de arriba a la derecha: agarre para repetir el clip (flecha en círculo)
+            if r.width() > 30.0 {
+                let c = Pos2::new(r.right() - 8.0, r.top() + 8.0);
+                let pts: Vec<Pos2> = (0..=12).map(|i| {
+                    let a = -0.6 + i as f32 / 12.0 * 4.9;
+                    c + Vec2::new(a.cos(), a.sin()) * 4.0
+                }).collect();
+                let fin = *pts.last().unwrap_or(&c);
+                painter.add(egui::Shape::line(pts, Stroke::new(1.2, Color32::from_white_alpha(210))));
+                painter.add(egui::Shape::convex_polygon(vec![fin + Vec2::new(-2.5, -2.0), fin + Vec2::new(2.5, -2.0), fin + Vec2::new(0.0, 1.8)], Color32::from_white_alpha(210), Stroke::NONE));
+            }
             let file = cl.file().to_string();
             if let Some((pk, secs)) = self.wave_peaks.get(&file) {
                 let ratio = cl.ratio(self.p.bpm);
@@ -1648,7 +1778,7 @@ impl StudioApp {
                 let h = (abajo - arriba) / 2.0;
                 let n = pk.len();
                 let por_px = ss / spx / ratio; // segundos del audio por píxel
-                painter.hline((r.left() + 1.0)..=(r.right() - 1.0), mid, Stroke::new(1.0, Color32::from_rgb(52, 118, 214)));
+                painter.hline((r.left() + 1.0)..=(r.right() - 1.0), mid, Stroke::new(1.0, linea));
                 let mut x = r.left() + 1.0;
                 while x < r.right() - 1.0 {
                     let t0 = cl.off + (x - r.left()) / spx * ss / ratio;
@@ -1819,9 +1949,9 @@ impl StudioApp {
             painter.rect_filled(franja, 0, Color32::from_gray(24));
             painter.hline(rect.x_range(), regla.bottom() - 0.5, Stroke::new(1.0, Color32::from_gray(33)));
             painter.hline(rect.x_range(), franja.bottom() - 0.5, Stroke::new(1.0, Color32::from_gray(46)));
-            if self.p.loop_b > self.p.loop_a {
-                let x0 = org.x + self.p.loop_a as f32 * bw;
-                let x1 = org.x + self.p.loop_b as f32 * bw;
+            if self.p.hay_bucle() {
+                let x0 = org.x + self.p.bucle().0 as f32 * spx;
+                let x1 = org.x + self.p.bucle().1 as f32 * spx;
                 let on = self.p.loop_on || self.p.punch;
                 let col = if self.p.punch { Color32::from_rgb(200, 70, 70) } else { ACCENT };
                 painter.rect_filled(Rect::from_min_max(Pos2::new(x0, regla.top() + 3.0), Pos2::new(x1, regla.bottom() - 3.0)), 3, col.gamma_multiply(if on { 0.55 } else { 0.18 }));
@@ -1868,8 +1998,8 @@ impl StudioApp {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
                 // sobre el bucle: bordes = estirar; adentro = mano para moverlo
-                if en_regla(p) && resp.hovered() && self.p.loop_b > self.p.loop_a && self.pl_drag.is_none() {
-                    let (x0, x1) = (org.x + self.p.loop_a as f32 * bw, org.x + self.p.loop_b as f32 * bw);
+                if en_regla(p) && resp.hovered() && self.p.hay_bucle() && self.pl_drag.is_none() {
+                    let (x0, x1) = (org.x + self.p.bucle().0 as f32 * spx, org.x + self.p.bucle().1 as f32 * spx);
                     if (p.x - x0).abs() <= 7.0 || (p.x - x1).abs() <= 7.0 {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     } else if p.x > x0 && p.x < x1 {
@@ -1917,6 +2047,26 @@ impl StudioApp {
             }
             None
         };
+        // como en BandLab: al pasar por el borde de un clip de audio o automatización el cursor avisa que se
+        // puede estirar (y lo mantiene mientras se estira)
+        if !self.plat.mobile && self.pl_drag.is_none() && resp.hovered() {
+            if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                if let Some((k, _, r)) = hit(self, p).filter(|h| h.0 != Kind::Pat) {
+                    let edge = 7.0f32.min(r.width() / 3.0);
+                    if k == Kind::Audio && p.y < r.top() + 16.0 && p.x > r.right() - 14.0 && r.width() > 30.0 {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Alias);
+                    } else if p.x > r.right() - edge || (k == Kind::Audio && p.x < r.left() + edge) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                }
+            }
+        }
+        if matches!(self.pl_drag, Some(PlDrag::Right { .. }) | Some(PlDrag::Left { .. })) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if matches!(self.pl_drag, Some(PlDrag::Repetir { .. })) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Alias);
+        }
         // arrastrar desde el navegador
         if let Some(path) = resp.dnd_release_payload::<PathBuf>() {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -1992,10 +2142,10 @@ impl StudioApp {
                     self.mano = Some(true);
                 } else if en_regla(pos) {
                     // regla: agarrar el bucle lo mueve; sus bordes lo achican o agrandan; fuera, se marca uno nuevo
-                    let bar_f = (pos.x - org.x) / bw;
-                    let (x0, x1) = (org.x + self.p.loop_a as f32 * bw, org.x + self.p.loop_b as f32 * bw);
-                    let hay = self.p.loop_b > self.p.loop_a;
-                    let (a0, b0) = (self.p.loop_a, self.p.loop_b);
+                    let bar_f = ((pos.x - org.x) / spx).max(0.0);
+                    let (a0, b0) = self.p.bucle();
+                    let (x0, x1) = (org.x + a0 as f32 * spx, org.x + b0 as f32 * spx);
+                    let hay = self.p.hay_bucle();
                     self.snap();
                     // con el dedo los bordes se agarran desde más lejos (el más cercano gana)
                     let borde = if movil { 22.0f32.min((x1 - x0) / 3.0).max(7.0) } else { 7.0 };
@@ -2008,9 +2158,15 @@ impl StudioApp {
                     } else if hay && pos.x > x0 && pos.x < x1 {
                         PlDrag::LoopMod { modo: 0, a0, b0, x0: bar_f }
                     } else {
-                        let a = (bar_f.floor().max(0.0) as u32).min(999);
-                        self.p.loop_a = a;
-                        self.p.loop_b = a + 1;
+                        // donde empieza: libre con el imán o en la cuadrícula
+                        let a = if self.snap_steps == 0 {
+                            self.iman(spx, &[], false, true).punto(bar_f)
+                        } else {
+                            let g = self.snap_steps.max(1);
+                            bar_f as u32 / g * g
+                        };
+                        let g = if self.snap_steps == 0 { spt() } else { self.snap_steps.max(1) };
+                        self.p.poner_bucle(a, a + g);
                         PlDrag::Loop { a }
                     });
                 } else if movil && !arriba(pos) && !levantado_clip {
@@ -2040,7 +2196,10 @@ impl StudioApp {
                         }
                         Kind::Audio => {
                             let c = &self.p.audio_clips[i];
-                            self.pl_drag = Some(if pos.x > r.right() - edge {
+                            let esquina = if movil { 26.0 } else { 14.0 };
+                            self.pl_drag = Some(if pos.y < r.top() + 16.0 && pos.x > r.right() - esquina && r.width() > 30.0 {
+                                PlDrag::Repetir { id: c.id, copias: vec![] }
+                            } else if pos.x > r.right() - edge {
                                 PlDrag::Right { kind: k, id: c.id }
                             } else if pos.x < r.left() + edge {
                                 PlDrag::Left { id: c.id, start: c.start, len: c.len, off: c.off }
@@ -2110,7 +2269,11 @@ impl StudioApp {
         }
         if self.pl_scrub {
             let paso = |x: f32, this: &Self| -> u32 {
-                let s = (((x - org.x) / spx).max(0.0)) as u32;
+                let sf = ((x - org.x) / spx).max(0.0);
+                if this.snap_steps == 0 {
+                    return this.iman(spx, &[], true, false).punto(sf);
+                }
+                let s = sf as u32;
                 let g = this.snap_steps.max(1);
                 (s + g / 2) / g * g
             };
@@ -2155,24 +2318,42 @@ impl StudioApp {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let snap = self.snap_steps.max(1) as i32;
                 let raw = (((pos.x - org.x) / spx).max(0.0)) as i32;
+                let raw_f = ((pos.x - org.x) / spx).max(0.0);
+                // imán: libre, pero se pega a lo que está cerca (compases, tiempos, otros clips, cabezal, bucle)
+                let iman = (self.snap_steps == 0).then(|| {
+                    let (fuera, con_bucle) = self.arrastrados();
+                    self.iman(spx, &fuera, con_bucle, true)
+                });
+                let pegar = |p: f32| -> u32 {
+                    match &iman {
+                        Some(m) => m.punto(p),
+                        None => {
+                            let g = snap as f32;
+                            ((p / g).round() * g).max(0.0) as u32
+                        }
+                    }
+                };
                 let (_, t) = self.pl_cell(pos);
                 let mut changed = false;
                 match self.pl_drag.as_mut().unwrap() {
                     PlDrag::Caja { .. } => {}
                     PlDrag::LoopMod { modo, a0, b0, x0 } => {
-                        let bar_f = (pos.x - org.x) / bw;
-                        let (na, nb) = match *modo {
+                        // todo en pasos: `x0` es el paso donde se agarró
+                        let (a0, b0, x0, modo) = (*a0, *b0, *x0, *modo);
+                        let (na, nb) = match modo {
                             0 => {
-                                let d = (bar_f - *x0).round() as i32;
-                                let a = (*a0 as i32 + d).max(0) as u32;
-                                (a, a + (*b0 - *a0))
+                                let ini = (a0 as f32 + raw_f - x0).max(0.0);
+                                let a = match &iman {
+                                    Some(m) => m.tramo(ini, b0 - a0),
+                                    None => pegar(ini),
+                                };
+                                (a, a + (b0 - a0))
                             }
-                            1 => ((bar_f.round().max(0.0) as u32).min(*b0 - 1), *b0),
-                            _ => (*a0, (bar_f.round().max(0.0) as u32).max(*a0 + 1)),
+                            1 => (pegar(raw_f).min(b0 - 1), b0),
+                            _ => (a0, pegar(raw_f).max(a0 + 1)),
                         };
-                        if self.p.loop_a != na || self.p.loop_b != nb {
-                            self.p.loop_a = na;
-                            self.p.loop_b = nb;
+                        if self.p.bucle() != (na, nb) {
+                            self.p.poner_bucle(na, nb);
                             changed = true;
                         }
                     }
@@ -2180,7 +2361,10 @@ impl StudioApp {
                         let _ = hay_pat;
                         let paso = snap;
                         let min_s = orig.iter().map(|o| o.3).min().unwrap_or(0) as i32;
-                        let d = (((raw - *s0) as f32 / paso as f32).round() as i32 * paso).max(-min_s);
+                        let d = match &iman {
+                            Some(m) => m.punto((min_s as f32 + raw_f - *s0 as f32).max(0.0)) as i32 - min_s,
+                            None => (((raw - *s0) as f32 / paso as f32).round() as i32 * paso).max(-min_s),
+                        };
                         let tmin = orig.iter().map(|o| o.2).min().unwrap_or(0) as i32;
                         let tmax = orig.iter().map(|o| o.2).max().unwrap_or(0) as i32;
                         let dt = (t as i32 - *tr0).clamp(-tmin, ntr as i32 - 1 - tmax);
@@ -2222,18 +2406,26 @@ impl StudioApp {
                         }
                     }
                     PlDrag::Loop { a } => {
-                        let b = ((pos.x - org.x) / bw).max(0.0).ceil() as u32;
-                        let (x, y) = if b > *a { (*a, b) } else { (b.saturating_sub(1).min(*a), *a + 1) };
-                        if self.p.loop_a != x || self.p.loop_b != y {
-                            self.p.loop_a = x;
-                            self.p.loop_b = y.max(x + 1);
+                        let a = *a;
+                        let b = pegar(raw_f);
+                        let (x, y) = if b > a { (a, b) } else if b < a { (b, a) } else { (a, a + snap.max(1) as u32) };
+                        if self.p.bucle() != (x, y) {
+                            self.p.poner_bucle(x, y);
                             changed = true;
                         }
                     }
                     PlDrag::Pat { idx, bar0, tr0, orig, moved } => {
                         // `bar0` guarda el paso donde se agarró
-                        let d = ((raw - *bar0) as f32 / snap as f32).round() as i32 * snap;
-                        let ns = (orig.inicio() as i32 + d).max(0) as u32;
+                        let ns = match &iman {
+                            Some(m) => {
+                                let largo = self.p.pattern(orig.pat).map(|p| p.bars * spb()).unwrap_or(spb());
+                                m.tramo((orig.inicio() as f32 + raw_f - *bar0 as f32).max(0.0), largo)
+                            }
+                            None => {
+                                let d = ((raw - *bar0) as f32 / snap as f32).round() as i32 * snap;
+                                (orig.inicio() as i32 + d).max(0) as u32
+                            }
+                        };
                         let nt = (orig.track as i32 + t as i32 - *tr0).clamp(0, ntr as i32 - 1) as u32;
                         if let Some(cl) = self.p.playlist.get_mut(*idx) {
                             if cl.inicio() != ns || cl.track != nt {
@@ -2245,10 +2437,22 @@ impl StudioApp {
                         }
                     }
                     PlDrag::Move { kind, id, s0, tr0, start, track, moved } => {
-                        let d = ((raw - *s0) as f32 / snap as f32).round() as i32 * snap;
-                        let ns = (*start as i32 + d).max(0) as u32;
-                        let nt = (*track as i32 + t as i32 - *tr0).clamp(0, ntr as i32 - 1) as u32;
                         let id = *id;
+                        let ns = match &iman {
+                            Some(m) => {
+                                let largo = match kind {
+                                    Kind::Audio => self.p.audio_clips.iter().find(|c| c.id == id).map(|c| c.len),
+                                    _ => self.p.autos.iter().find(|c| c.id == id).map(|c| c.len),
+                                }
+                                .unwrap_or(1);
+                                m.tramo((*start as f32 + raw_f - *s0 as f32).max(0.0), largo)
+                            }
+                            None => {
+                                let d = ((raw - *s0) as f32 / snap as f32).round() as i32 * snap;
+                                (*start as i32 + d).max(0) as u32
+                            }
+                        };
+                        let nt = (*track as i32 + t as i32 - *tr0).clamp(0, ntr as i32 - 1) as u32;
                         let (cs, ct) = match kind {
                             Kind::Audio => self.p.audio_clips.iter_mut().find(|c| c.id == id).map(|c| (&mut c.start, &mut c.track)).unzip(),
                             _ => self.p.autos.iter_mut().find(|c| c.id == id).map(|c| (&mut c.start, &mut c.track)).unzip(),
@@ -2269,8 +2473,18 @@ impl StudioApp {
                             _ => self.p.autos.iter().find(|c| c.id == id).map(|c| c.start),
                         };
                         if let Some(st) = start {
-                            let end = ((raw + snap / 2) / snap * snap).max(st as i32 + 1) as u32;
-                            let nl = (end - st).max(1);
+                            let end = if iman.is_some() { pegar(raw_f) as i32 } else { (raw + snap / 2) / snap * snap }.max(st as i32 + 1) as u32;
+                            let mut nl = (end - st).max(1);
+                            // el audio no se alarga más allá de donde termina su archivo (como en BandLab)
+                            if *kind == Kind::Audio {
+                                if let Some(c) = self.p.audio_clips.iter().find(|c| c.id == id) {
+                                    if let Some((_, secs)) = self.wave_peaks.get(c.file()) {
+                                        let ss = self.p.step_secs() as f32;
+                                        let tope = (((secs - c.off).max(0.0) * c.ratio(self.p.bpm) / ss).ceil() as u32).max(1);
+                                        nl = nl.min(tope.max(c.len));
+                                    }
+                                }
+                            }
                             let l = match kind {
                                 Kind::Audio => self.p.audio_clips.iter_mut().find(|c| c.id == id).map(|c| &mut c.len),
                                 _ => self.p.autos.iter_mut().find(|c| c.id == id).map(|c| &mut c.len),
@@ -2283,9 +2497,43 @@ impl StudioApp {
                             }
                         }
                     }
+                    PlDrag::Repetir { id, copias } => {
+                        let id = *id;
+                        if let Some(base) = self.p.audio_clips.iter().find(|c| c.id == id).cloned() {
+                            let len = base.len.max(1);
+                            // hasta dónde llega (con la cuadrícula); la última vuelta puede quedar cortada
+                            let fin = (if iman.is_some() { pegar(raw_f) } else { ((raw + snap / 2) / snap * snap).max(0) as u32 }).max(base.start + len);
+                            let total = fin - base.start;
+                            let mut piezas: Vec<(u32, u32)> = vec![];
+                            let mut s = base.start + len;
+                            while s < base.start + total {
+                                piezas.push((s, len.min(base.start + total - s)));
+                                s += len;
+                            }
+                            let ahora: Vec<(u32, u32)> = copias.iter().filter_map(|cid| self.p.audio_clips.iter().find(|c| c.id == *cid).map(|c| (c.start, c.len))).collect();
+                            if ahora != piezas {
+                                let viejas = std::mem::take(copias);
+                                self.p.audio_clips.retain(|c| !viejas.contains(&c.id));
+                                let mut nuevas = vec![];
+                                for (s, l) in piezas {
+                                    let nid = self.p.new_id();
+                                    let mut c = base.clone();
+                                    c.id = nid;
+                                    c.start = s;
+                                    c.len = l;
+                                    // cada vuelta empieza donde empieza el clip, sin fundido de entrada si va pegada
+                                    c.fade_in = 0.0;
+                                    self.p.audio_clips.push(c);
+                                    nuevas.push(nid);
+                                }
+                                *copias = nuevas;
+                                changed = true;
+                            }
+                        }
+                    }
                     PlDrag::Left { id, start, len, off } => {
                         let end = *start + *len;
-                        let ns = (((raw + snap / 2) / snap * snap).max(0) as u32).min(end - 1);
+                        let ns = (if iman.is_some() { pegar(raw_f) } else { ((raw + snap / 2) / snap * snap).max(0) as u32 }).min(end - 1);
                         let (id, st0, off0) = (*id, *start, *off);
                         let ss = self.p.step_secs() as f32;
                         let bpm = self.p.bpm;
@@ -2333,7 +2581,9 @@ impl StudioApp {
                 match &d {
                     Some(PlDrag::Loop { .. }) | Some(PlDrag::LoopMod { .. }) => {
                         self.p.loop_on = true;
-                        self.msg = format!("Bucle: compases {} a {}.", self.p.loop_a + 1, self.p.loop_b);
+                        let (a, b) = self.p.bucle();
+                        let ss = self.p.step_secs();
+                        self.msg = format!("Bucle de {:.1} s a {:.1} s.", a as f64 * ss, b as f64 * ss);
                     }
                     // lo movido sigue elegido en su lugar nuevo
                     Some(PlDrag::Grupo { orig, .. }) => {
@@ -2373,9 +2623,13 @@ impl StudioApp {
                 self.pl_barra = None;
                 if en_franja(pos) {
                     if pos.x >= org.x {
-                        let s = (((pos.x - org.x) / spx).max(0.0)) as u32;
-                        let g = self.snap_steps.max(1);
-                        self.play_from = (s + g / 2) / g * g;
+                        let sf = ((pos.x - org.x) / spx).max(0.0);
+                        self.play_from = if self.snap_steps == 0 {
+                            self.iman(spx, &[], true, false).punto(sf)
+                        } else {
+                            let g = self.snap_steps.max(1);
+                            (sf as u32 + g / 2) / g * g
+                        };
                         if !self.song_mode {
                             self.set_song_mode(true);
                         }
@@ -2385,8 +2639,8 @@ impl StudioApp {
                     }
                 } else if en_regla(pos) {
                     // un clic sobre el bucle lo prende o lo apaga
-                    let (x0, x1) = (org.x + self.p.loop_a as f32 * bw, org.x + self.p.loop_b as f32 * bw);
-                    if self.p.loop_b > self.p.loop_a && pos.x > x0 && pos.x < x1 {
+                    let (x0, x1) = (org.x + self.p.bucle().0 as f32 * spx, org.x + self.p.bucle().1 as f32 * spx);
+                    if self.p.hay_bucle() && pos.x > x0 && pos.x < x1 {
                         self.snap();
                         self.p.loop_on = !self.p.loop_on;
                         self.send();
@@ -2518,6 +2772,13 @@ impl StudioApp {
                     self.snap();
                     self.p.loop_on = !self.p.loop_on;
                     self.send();
+                } else if pos.x > ui.clip_rect().left() + tn {
+                    // lugar vacío de una pista: pegar, poner el patrón, importar audio y la cuadrícula
+                    let (step, t) = self.pl_cell(pos);
+                    if (t as usize) < self.p.tracks.len() {
+                        self.elegir_pista(t);
+                        self.pl_barra = Some(Barra { clip: None, ancla: pos, track: t, step, cuadros: 0 });
+                    }
                 }
             }
         }
@@ -2626,6 +2887,82 @@ impl StudioApp {
                         cerrar = true;
                     }
                 });
+                // copiar, cortar y pegar la pista entera
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 16.0) / 3.0;
+                    if ui.add(egui::Button::new("Copiar").min_size(Vec2::new(w, alto))).clicked() {
+                        self.copiar_pista(t);
+                        cerrar = true;
+                    }
+                    if ui.add(egui::Button::new("Cortar").min_size(Vec2::new(w, alto))).clicked() {
+                        self.cortar_pista(t);
+                        cerrar = true;
+                    }
+                    let copia = match &self.pl_copia {
+                        Some(ClipCopia::Pista(c)) => Some((**c).clone()),
+                        _ => None,
+                    };
+                    if ui.add_enabled(copia.is_some(), egui::Button::new("Pegar debajo").min_size(Vec2::new(w, alto))).clicked() {
+                        if let Some(c) = copia {
+                            self.pegar_pista_bajo(t, c);
+                        }
+                        cerrar = true;
+                    }
+                });
+                // color de la pista (sus clips de audio y la franja de la cabecera)
+                ui.add_space(4.0);
+                ui.label(RichText::new("Color").small().color(DIM));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    const COLORES: [[u8; 3]; 8] = [[160, 90, 240], [64, 132, 236], [40, 190, 200], [60, 190, 110], [240, 190, 50], [245, 130, 50], [235, 70, 70], [230, 90, 170]];
+                    let actual = pista.color;
+                    let lado = if movil { 28.0 } else { 20.0 };
+                    // sin color propio: el de siempre
+                    let (r0, resp0) = ui.allocate_exact_size(Vec2::splat(lado), Sense::click());
+                    ui.painter().circle_stroke(r0.center(), lado / 2.0 - 1.0, Stroke::new(1.5, Color32::from_gray(150)));
+                    ui.painter().line_segment([r0.left_bottom() + Vec2::new(4.0, -4.0), r0.right_top() + Vec2::new(-4.0, 4.0)], Stroke::new(1.5, Color32::from_gray(150)));
+                    if actual.is_none() {
+                        ui.painter().circle_stroke(r0.center(), lado / 2.0 + 1.5, Stroke::new(1.5, Color32::WHITE));
+                    }
+                    if resp0.on_hover_text("Sin color propio").clicked() && actual.is_some() {
+                        self.snap();
+                        self.p.pista_mut(t as usize).color = None;
+                        self.cambios = true;
+                    }
+                    for c in COLORES {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(lado), Sense::click());
+                        ui.painter().circle_filled(r.center(), lado / 2.0 - 1.0, Color32::from_rgb(c[0], c[1], c[2]));
+                        if actual == Some(c) {
+                            ui.painter().circle_stroke(r.center(), lado / 2.0 + 1.5, Stroke::new(1.5, Color32::WHITE));
+                        }
+                        if resp.clicked() && actual != Some(c) {
+                            self.snap();
+                            self.p.pista_mut(t as usize).color = Some(c);
+                            self.cambios = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                // grabar, importar y exportar (como en BandLab)
+                let grabando = self.rec_track.is_some() || self.rec.is_some();
+                if ui.add_enabled(!grabando, egui::Button::new("Grabar en esta pista").min_size(Vec2::new(ui.available_width(), alto))).on_hover_text("Elige esta pista y empieza a grabar con el micrófono desde el cabezal").clicked() {
+                    self.elegir_pista(t);
+                    self.rec_track_start();
+                    cerrar = true;
+                }
+                if boton(ui, "Importar audio aquí…") {
+                    if self.plat.mobile {
+                        self.importar_en = Some(t);
+                        self.elegir_audio = Some(None);
+                    } else if let Some(p) = self.pick_audio() {
+                        self.import_to_playlist(&p, t, self.play_from);
+                    }
+                    cerrar = true;
+                }
+                if ui.add_enabled(self.job.is_none(), egui::Button::new("Exportar pista como audio (WAV)").min_size(Vec2::new(ui.available_width(), alto))).on_hover_text("Guarda solo lo que suena en esta pista, con sus efectos").clicked() {
+                    self.exportar_pista(t);
+                    cerrar = true;
+                }
                 self.menu_pista_extra(ui, t, &mut cerrar);
                 ui.separator();
                 if ui.add(egui::Button::new(RichText::new("Borrar pista").color(RED)).min_size(Vec2::new(ui.available_width(), alto))).clicked() {
@@ -2676,6 +3013,17 @@ impl StudioApp {
                 if self.menu_portapapeles(ui, kind, idx, step) {
                     close = true;
                     return;
+                }
+                // como «Fijar ciclo» de BandLab: el bucle de la regla abarca este clip
+                if let Some((_, s, l)) = self.lugar_de_clip(kind, idx) {
+                    if item(ui, "Bucle en este clip") {
+                        self.snap();
+                        self.p.poner_bucle(s, s + l);
+                        self.p.loop_on = true;
+                        self.send();
+                        self.msg = "Bucle puesto en el clip.".into();
+                        close = true;
+                    }
                 }
                 match kind {
                     Kind::Pat => {
@@ -3799,7 +4147,12 @@ impl StudioApp {
         }
         // grabación multipista: si hay pistas de audio armadas, graban todas a la vez
         let armados: Vec<u32> = self.p.channels.iter().filter(|c| c.armado && c.inst == Inst::Audio).map(|c| c.id).collect();
+        // pista elegida en la playlist: la toma va ahí (como en BandLab), con el canal de audio que ya
+        // suena en esa pista si tiene uno
+        let fila = self.pista_elegida();
+        let canal_fila = fila.and_then(|t| self.p.audio_clips.iter().filter(|c| c.track == t).map(|c| c.ch).find(|&ch| self.p.channel(ch).is_some_and(|c| c.inst == Inst::Audio)));
         let ch = match self.p.channel(self.sel_ch) {
+            _ if armados.is_empty() && canal_fila.is_some() => canal_fila.unwrap_or_default(),
             _ if !armados.is_empty() => {
                 if armados.contains(&self.sel_ch) {
                     self.sel_ch
@@ -3808,7 +4161,7 @@ impl StudioApp {
                 }
             }
             Some(c) if c.inst == Inst::Audio => c.id,
-            Some(c) if c.inst == Inst::Vocal => {
+            Some(c) if c.inst == Inst::Vocal && fila.is_none() => {
                 let id = c.id;
                 self.rec_start(id);
                 return;
@@ -3825,13 +4178,23 @@ impl StudioApp {
                 id
             }
         };
-        let region = (self.p.loop_b > self.p.loop_a && (self.p.loop_on || self.p.punch)).then(|| (self.p.loop_a * spb(), self.p.loop_b * spb()));
+        let region = (self.p.hay_bucle() && (self.p.loop_on || self.p.punch)).then(|| self.p.bucle());
         let looped = self.p.loop_on && region.is_some();
+        // arranque antes del punto de grabación (por defecto 4 s, en tiempos enteros) para entrar a tiempo
+        let pr = if looped || self.settings.preroll == 0 {
+            0
+        } else {
+            let pasos = (self.settings.preroll as f64 / self.p.step_secs()).round() as u32;
+            pasos.div_ceil(spt().max(1)) * spt().max(1)
+        };
         let from = match region {
             Some((a, _)) if looped => a,
-            Some((a, _)) => a.saturating_sub(16),
+            Some((a, _)) => a.saturating_sub(if pr > 0 { pr } else { 16 }),
             None => self.play_from,
         };
+        // sin región: se graba desde `from`, pero suena desde antes (lo de antes no queda en la toma)
+        let antes = if region.is_none() { pr.min(from) } else { 0 };
+        let con_preroll = antes > 0 || region.is_some_and(|(a, _)| !looped && a > from);
         self.mic_mon = None;
         self.ruido_sync();
         let canal_de = |s: &Self, id: u32| -> usize { s.p.channel(id).map(|c| c.entrada).filter(|e| *e > 0).map(|e| e as usize).unwrap_or(s.settings.canal_entrada as usize) };
@@ -3851,18 +4214,22 @@ impl StudioApp {
                 }
                 self.song_mode = true;
                 // precuenta: compases de metrónomo antes de que arranque (no en bucle)
-                let precuenta = if looped { 0 } else { self.settings.precuenta.min(2) as u32 * spb() };
+                // con arranque antes no hace falta la precuenta del metrónomo: ya suena la canción
+                let precuenta = if looped || con_preroll { 0 } else { self.settings.precuenta.min(2) as u32 * spb() };
                 if precuenta > 0 {
                     self.cmd(Cmd::Precuenta(precuenta));
                 }
-                self.play(from);
-                let precuenta_s = precuenta as f32 * self.p.step_secs() as f32;
+                self.play(from - antes);
+                let precuenta_s = (precuenta + antes) as f32 * self.p.step_secs() as f32;
                 if precuenta > 0 {
                     self.msg = format!("Precuenta de {} compás(es)…", precuenta / spb());
                 }
                 // carril libre desde donde empieza hasta el final de la canción
                 let fin = (self.p.song_bars() * spb()).max(from + 64);
-                let track = self.p.audio_clips.iter().find(|c| c.ch == ch && c.start >= from).map(|c| c.track).unwrap_or_else(|| self.free_track(from, fin - from));
+                let track = match fila {
+                    Some(t) => t,
+                    None => self.p.audio_clips.iter().find(|c| c.ch == ch && c.start >= from).map(|c| c.track).unwrap_or_else(|| self.free_track(from, fin - from)),
+                };
                 self.ensure_tracks(track + 1);
                 self.rec_track = Some(TrackRec { r, ch, from, region, looped, started: Instant::now(), track, precuenta_s });
                 // carriles de las otras pistas armadas: el suyo si ya grabaron, si no uno libre debajo
@@ -3885,7 +4252,8 @@ impl StudioApp {
                 let n_extra = self.rec_extra.len();
                 // después de guardar la grabación: así la escucha usa este micrófono y no abre otro
                 self.escucha_sync();
-                self.msg = if looped { "Grabando en bucle: cada vuelta es una toma. Espacio o Detener para terminar.".into() } else if region.is_some() { "Grabando con punch: solo se guarda la región marcada.".into() } else { "Grabando en la pista de audio… Espacio o Detener para terminar.".into() };
+                let donde = format!("«{}»", self.p.tracks.get(track as usize).cloned().unwrap_or_default());
+                self.msg = if looped { "Grabando en bucle: cada vuelta es una toma. Espacio o Detener para terminar.".into() } else if region.is_some() { "Grabando con punch: solo se guarda la región marcada.".into() } else if antes > 0 { format!("La canción arranca {:.0} s antes; grabando en la pista {donde}… Espacio o Detener para terminar.", antes as f64 * self.p.step_secs()) } else { format!("Grabando en la pista {donde}… Espacio o Detener para terminar.") };
                 if n_extra > 0 {
                     self.msg = format!("Grabando {} pistas a la vez (multipista)… Espacio o Detener para terminar.", n_extra + 1);
                 }
@@ -3901,6 +4269,11 @@ impl StudioApp {
         self.cmd(Cmd::Metronome(self.metro));
         self.escucha_sync();
         self.status.playing.store(false, Ordering::Relaxed);
+        // el cabezal vuelve a donde empezó la grabación (así puedes escucharla o volver a grabar)
+        let inicio = tr.region.map(|r| r.0).unwrap_or(tr.from);
+        self.play_from = inicio;
+        self.pausa = None;
+        let antes: std::collections::HashSet<u32> = self.p.audio_clips.iter().map(|c| c.id).collect();
         let ts = now_secs();
         let n = self.guardar_grabacion(tr, ts);
         let mut pistas = 1;
@@ -3918,7 +4291,26 @@ impl StudioApp {
                 "Toma grabada en la playlist.".into()
             };
         }
+        let nuevos: Vec<u32> = self.p.audio_clips.iter().map(|c| c.id).filter(|id| !antes.contains(id)).collect();
+        self.ultima_toma = (!nuevos.is_empty()).then_some((nuevos, inicio));
         self.send();
+    }
+
+    /// Si se borró la última toma grabada, el cabezal vuelve a donde empezó esa grabación.
+    pub(super) fn vigilar_toma(&mut self) {
+        let Some((ids, inicio)) = &self.ultima_toma else { return };
+        if self.rec_track.is_some() {
+            return;
+        }
+        if !ids.iter().any(|id| self.p.audio_clips.iter().any(|c| c.id == *id)) {
+            let inicio = *inicio;
+            self.ultima_toma = None;
+            if !self.playing() {
+                self.play_from = inicio;
+                self.pausa = None;
+                self.msg = "Toma borrada: el cabezal volvió a donde empezaste a grabar.".into();
+            }
+        }
     }
 
     /// Guarda lo grabado en una pista (tomas y clips). Devuelve cuántas tomas quedaron (0 = nada).
@@ -4167,10 +4559,14 @@ impl StudioApp {
         #[cfg(target_os = "android")]
         let path = Some(self.plat.export_dir.join(&name));
         if let Some(p) = path {
-            self.msg = match std::fs::write(&p, bytes) {
+            let r = std::fs::write(&p, bytes);
+            let ok = r.is_ok();
+            self.msg = match r {
                 Ok(_) => format!("MIDI exportado: {}", p.display()),
                 Err(e) => format!("No se pudo escribir el MIDI: {e}"),
             };
+            let detalle = if ok { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { self.msg.clone() };
+            self.carga_terminada("Exportando el patrón en MIDI", ok, detalle);
         }
     }
 
@@ -5060,7 +5456,7 @@ impl StudioApp {
             ui.close();
             self.export_midi();
         }
-        if ui.add_enabled(self.job.is_none(), egui::Button::new("Exportar stems (una pista WAV por canal)")).clicked() {
+        if ui.add_enabled(self.job.is_none(), egui::Button::new("Descargar stems (un WAV por pista)")).clicked() {
             ui.close();
             self.start_export(Format::Stems);
         }
