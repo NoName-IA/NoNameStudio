@@ -1,4 +1,4 @@
-//! Piano Roll en la PC, al estilo del editor MIDI de BandLab: panel lateral con la herramienta,
+//! Piano Roll en la PC: panel lateral con la herramienta,
 //! las notas nuevas, acciones sobre las notas elegidas (o todas), la escala y más; y en la cabecera
 //! las pestañas de las vistas (F5…F8) y el zoom.
 use super::*;

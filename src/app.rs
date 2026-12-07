@@ -282,7 +282,7 @@ pub struct StudioApp {
     /// (LUFS, ganancia del limitador) del último masterizado
     master_lufs: Option<(f32, f32)>,
     master_target: usize,
-    /// mastering estilo BandLab: estilo, intensidad (0 ligero, 1 normal, 2 pesado), graves/medios/agudos
+    /// mastering: estilo, intensidad (0 ligero, 1 normal, 2 pesado), graves/medios/agudos
     /// y canción de referencia (nombre, sonoridad, balance de graves/medios/agudos)
     master_estilo: usize,
     master_int: f32,
@@ -1748,7 +1748,7 @@ impl StudioApp {
             let (cb, tb) = (spb() as u64, spt() as u64);
             format!("{:03}:{}:{:02}", s / cb + 1, (s % cb) / tb + 1, s % tb + 1)
         } else {
-            // minutos, segundos y décimas (como en BandLab): 02:15.4
+            // minutos, segundos y décimas: 02:15.4
             let d = (pos * self.p.step_secs() * 10.0) as u64;
             format!("{:02}:{:02}.{}", d / 600, d / 10 % 60, d % 10)
         };
@@ -3067,7 +3067,7 @@ impl StudioApp {
                     let r = Rect::from_min_size(Pos2::new(gx + n.s as f32 * cw + 1.0, row_y(n.m) + 1.0), Vec2::new(n.l as f32 * cw - 2.0, rh - 2.0));
                     let a = (0.45 + 0.55 * n.v).clamp(0.0, 1.0);
                     painter.rect_filled(r, 2, c32(pat.color).gamma_multiply(a));
-                    // fuerza de la nota: una rayita adentro, tan larga como fuerte suena (como en BandLab)
+                    // fuerza de la nota: una rayita adentro, tan larga como fuerte suena
                     if r.height() >= 8.0 && r.width() > 10.0 {
                         let largo = (r.width() - 8.0) * n.v.clamp(0.0, 1.0);
                         painter.hline((r.left() + 3.0)..=(r.left() + 3.0 + largo), r.bottom() - 2.5, Stroke::new(1.5, Color32::from_white_alpha(150)));

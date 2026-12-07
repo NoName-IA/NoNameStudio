@@ -14,7 +14,7 @@ impl StudioApp {
         RH * self.roll_zy
     }
 
-    /// El Piano Roll ocupa toda la pantalla, como en FL Studio (en el teléfono y en la PC). En la PC,
+    /// El Piano Roll ocupa toda la pantalla (en el teléfono y en la PC). En la PC,
     /// cerrar la zona de abajo (F6 otra vez) también lo cierra.
     pub(super) fn roll_es_completo(&self) -> bool {
         self.view == View::Roll && (self.plat.mobile || self.ver_vista)

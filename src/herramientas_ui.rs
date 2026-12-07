@@ -1,4 +1,4 @@
-//! Herramientas del menú de un clip de audio (como las de BandLab): limpiar la voz, quitar ruido,
+//! Herramientas del menú de un clip de audio: limpiar la voz, quitar ruido,
 //! cambiar la voz, separar en pistas (Splitter), audio a MIDI, marcar el tempo, estirar rápido,
 //! exportar el pasaje, guardarlo en «Mis sonidos» y buscar sonidos parecidos.
 //! Todo lo pesado corre en otro hilo; el resultado llega por `FileMsg::Herramienta`.

@@ -55,7 +55,7 @@ pub fn export_full(proj: &Project, bank: &Bank, dir: &Path, fmt: Format, opts: &
     if fmt == Format::Stems {
         let folder = dir.join(format!("{base} - stems"));
         std::fs::create_dir_all(&folder).map_err(|e| format!("No se pudo crear {}: {e}", folder.display()))?;
-        // como los stems de BandLab: un WAV por cada pista de la playlist que tiene algo y suena
+        // un WAV por cada pista de la playlist que tiene algo y suena
         let usada = |t: usize| proj.playlist.iter().any(|c| c.track as usize == t) || proj.audio_clips.iter().any(|c| c.track as usize == t) || proj.autos.iter().any(|c| c.track as usize == t);
         let pistas: Vec<usize> = (0..proj.tracks.len()).filter(|&t| usada(t) && proj.pista_suena(t).is_some()).collect();
         let n = pistas.len().max(1);

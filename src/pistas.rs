@@ -1,4 +1,4 @@
-//! Pistas de la playlist como en FL Studio: se elige una pista (clic en su cabecera o en un lugar vacío
+//! Pistas de la playlist: se elige una pista (clic en su cabecera o en un lugar vacío
 //! de su carril) o un clip, y los atajos actúan sobre lo elegido: borrar (Supr), copiar, cortar, pegar,
 //! duplicar, renombrar (F2), subir y bajar la pista, elegir la de arriba o abajo, silenciar y solo.
 use super::*;

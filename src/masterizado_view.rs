@@ -179,7 +179,7 @@ impl StudioApp {
                 self.send();
             }
         }
-        // al rato de dejar de mover algo del panel, se masteriza solo (como BandLab)
+        // al rato de dejar de mover algo del panel, se masteriza solo
         if let Some(t) = self.mast_pendiente {
             let espera = std::time::Duration::from_millis(600);
             if t.elapsed() >= espera {

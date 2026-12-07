@@ -254,8 +254,7 @@ pub(super) enum PlDrag {
     Move { kind: Kind, id: u32, s0: i32, tr0: i32, start: u32, track: u32, moved: bool },
     Right { kind: Kind, id: u32 },
     Left { id: u32, start: u32, len: u32, off: f32 },
-    /// esquina de arriba a la derecha de un clip de audio: repetirlo hacia la derecha (como el bucle de
-    /// BandLab); `copias` son los clips que ya se agregaron en este arrastre
+    /// esquina de arriba a la derecha de un clip de audio: repetirlo hacia la derecha; `copias` son los clips que ya se agregaron en este arrastre
     Repetir { id: u32, copias: Vec<u32> },
     Loop { a: u32 },
     /// bucle ya marcado: moverlo (0), borde izquierdo (1) o derecho (2); `x0`: compás donde se agarró
@@ -368,7 +367,7 @@ pub(super) enum FileMsg {
 
 pub(super) type MasterRes = Result<(f32, f32, [Band; 6], CompP), String>;
 
-/// Cadenas de efectos para voz (como los presets de «Efectos» de BandLab):
+/// Cadenas de efectos para voz:
 /// nombre, ayuda, corte de graves (Hz, 0 = apagado), corte de agudos (Hz, 0 = apagado),
 /// (450 Hz, 2,2 kHz, agudos) en dB, (umbral, razón, ganancia) del compresor, reverb, delay, espacio.
 pub(super) const VOZ_FX: [(&str, &str, f32, f32, [f32; 3], (f32, f32, f32), f32, f32, f32); 8] = [
@@ -449,7 +448,7 @@ pub(super) fn balance_3(a: &[f32], sr: f32) -> [f32; 3] {
 pub(super) fn cadena_master(estilo: usize, int: f32, eq3: [f32; 3]) -> ([Band; 6], CompP) {
     let (_, _, e, ratio) = MASTER_ESTILOS[estilo.min(MASTER_ESTILOS.len() - 1)];
     let int = int.clamp(0.0, 2.0);
-    // los estilos se marcan bastante (como en BandLab): se nota la diferencia al prender y apagar
+    // los estilos se marcan bastante: se nota la diferencia al prender y apagar
     let k = int_valores(int).1 * 1.6;
     let mut eq = default_eq();
     eq[0].on = true;
@@ -1252,7 +1251,7 @@ impl StudioApp {
             egui::ComboBox::from_id_salt("snap").width(70.0).selected_text(cur).show_ui(ui, |ui| {
                 for (v, n) in names {
                     let ayuda = match v {
-                        0 => "Mueves libre; cerca de un compás, un tiempo, el borde de otro clip, el cabezal o el bucle se pega solo (como en BandLab)",
+                        0 => "Mueves libre; cerca de un compás, un tiempo, el borde de otro clip, el cabezal o el bucle se pega solo",
                         1 => "Todo se mueve de a semicorchea",
                         _ => "Todo se pega a esta cuadrícula",
                     };
@@ -1749,7 +1748,7 @@ impl StudioApp {
         let dibujar_audio = |painter: &egui::Painter, cl: &AudioClip, t: f32| {
             let r = levantar(painter, suave(egui::Id::new(("clip_audio", cl.id)), step_rect(cl.track, cl.start, cl.len).translate(desfase(Kind::Audio, cl.id))), t);
             let chn = self.p.channel(cl.ch);
-            // como en BandLab: cuerpo azul, banda con el nombre y onda celeste llena (o del color de la pista)
+            // cuerpo azul, banda con el nombre y onda celeste llena (o del color de la pista)
             let tono = self.p.pista(cl.track as usize).color.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
             let (cuerpo, onda, banda_c, borde, linea) = match tono {
                 Some(c) => (lerp_col(c, Color32::BLACK, 0.55), lerp_col(c, Color32::WHITE, 0.25), lerp_col(c, Color32::BLACK, 0.65), c, lerp_col(c, Color32::BLACK, 0.3)),
@@ -2017,7 +2016,7 @@ impl StudioApp {
             }
         }
 
-        // ---------- cabeceras de pista: fijas a la izquierda, como en BandLab ----------
+        // ---------- cabeceras de pista: fijas a la izquierda ----------
         self.cabeceras_pista(ui, rect, org, tn, rul);
 
         // ---------- interacción ----------
@@ -2047,7 +2046,7 @@ impl StudioApp {
             }
             None
         };
-        // como en BandLab: al pasar por el borde de un clip de audio o automatización el cursor avisa que se
+        // al pasar por el borde de un clip de audio o automatización el cursor avisa que se
         // puede estirar (y lo mantiene mientras se estira)
         if !self.plat.mobile && self.pl_drag.is_none() && resp.hovered() {
             if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
@@ -2475,7 +2474,7 @@ impl StudioApp {
                         if let Some(st) = start {
                             let end = if iman.is_some() { pegar(raw_f) as i32 } else { (raw + snap / 2) / snap * snap }.max(st as i32 + 1) as u32;
                             let mut nl = (end - st).max(1);
-                            // el audio no se alarga más allá de donde termina su archivo (como en BandLab)
+                            // el audio no se alarga más allá de donde termina su archivo
                             if *kind == Kind::Audio {
                                 if let Some(c) = self.p.audio_clips.iter().find(|c| c.id == id) {
                                     if let Some((_, secs)) = self.wave_peaks.get(c.file()) {
@@ -2943,7 +2942,7 @@ impl StudioApp {
                     }
                 });
                 ui.add_space(4.0);
-                // grabar, importar y exportar (como en BandLab)
+                // grabar, importar y exportar
                 let grabando = self.rec_track.is_some() || self.rec.is_some();
                 if ui.add_enabled(!grabando, egui::Button::new("Grabar en esta pista").min_size(Vec2::new(ui.available_width(), alto))).on_hover_text("Elige esta pista y empieza a grabar con el micrófono desde el cabezal").clicked() {
                     self.elegir_pista(t);
@@ -3014,7 +3013,7 @@ impl StudioApp {
                     close = true;
                     return;
                 }
-                // como «Fijar ciclo» de BandLab: el bucle de la regla abarca este clip
+                // el bucle de la regla abarca este clip
                 if let Some((_, s, l)) = self.lugar_de_clip(kind, idx) {
                     if item(ui, "Bucle en este clip") {
                         self.snap();
@@ -4147,7 +4146,7 @@ impl StudioApp {
         }
         // grabación multipista: si hay pistas de audio armadas, graban todas a la vez
         let armados: Vec<u32> = self.p.channels.iter().filter(|c| c.armado && c.inst == Inst::Audio).map(|c| c.id).collect();
-        // pista elegida en la playlist: la toma va ahí (como en BandLab), con el canal de audio que ya
+        // pista elegida en la playlist: la toma va ahí, con el canal de audio que ya
         // suena en esa pista si tiene uno
         let fila = self.pista_elegida();
         let canal_fila = fila.and_then(|t| self.p.audio_clips.iter().filter(|c| c.track == t).map(|c| c.ch).find(|&ch| self.p.channel(ch).is_some_and(|c| c.inst == Inst::Audio)));
