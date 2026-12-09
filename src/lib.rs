@@ -13,6 +13,7 @@ pub mod asociacion;
 pub mod audio;
 pub mod banco;
 pub mod compartir;
+pub mod dj;
 pub mod dsp;
 pub mod efectos;
 pub mod engine;

@@ -133,7 +133,8 @@ Todos los atajos se cambian en **Ajustes > Teclas**. Los de fábrica:
 | Detener | Shift + Espacio |
 | Cambiar PAT / SONG | Enter |
 | Grabar | Ctrl + R |
-| Channel Rack · Piano Roll · Mixer · Pads | F5 · F6 · F7 · F8 |
+| Channel Rack · Piano Roll · Mixer · Pads | F1 · F2 · F3 · F4 |
+| MixEngine (mezclar como DJ) | F5 |
 | Guardar · Guardar como | Ctrl + S · Ctrl + Shift + S |
 | Abrir · Nuevo · Deshacer | Ctrl + O · Ctrl + N · Ctrl + Z |
 | Exportar MP3 · WAV | Ctrl + E · Ctrl + Shift + E |

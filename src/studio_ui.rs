@@ -124,6 +124,8 @@ pub(super) struct Settings {
     pub midi_map: Vec<(u8, AutoTarget)>,
     /// el zoom de la Playlist y el del Piano Roll se mueven juntos
     pub zoom_vinculado: bool,
+    /// la vista corre con el cabezal mientras suena (Playlist y Piano Roll)
+    pub seguir: bool,
     /// versión nueva que dejaste para después («Ahora no»): no se vuelve a avisar al abrir
     pub act_omitida: String,
     /// descarga publicada que resultó no ser más nueva (la dirección incluye el commit): no se vuelve a
@@ -212,6 +214,7 @@ impl Default for Settings {
             midi_overdub: true,
             midi_map: vec![],
             zoom_vinculado: false,
+            seguir: true,
             act_omitida: String::new(),
             act_rota: String::new(),
             act_manual: false,
@@ -913,7 +916,7 @@ impl StudioApp {
 
     // ============================ navegador ============================
 
-    fn browser_roots(&self) -> Vec<(String, PathBuf)> {
+    pub(super) fn browser_roots(&self) -> Vec<(String, PathBuf)> {
         let mut v = vec![("Samples del proyecto".to_string(), media::samples_dir(&self.plat.data_dir)), ("Grabaciones".to_string(), self.plat.data_dir.join("audio"))];
         #[cfg(not(target_os = "android"))]
         {
@@ -1241,10 +1244,31 @@ impl StudioApp {
         ui.label(RichText::new(ayuda).small().color(DIM));
     }
 
+    /// Botón «Seguir»: puesto, la vista corre con el cabezal mientras suena; quitado, la vista se queda
+    /// donde la dejes y te mueves libre con la rueda, el arrastre o las barras.
+    pub(super) fn boton_seguir(&mut self, ui: &mut Ui) {
+        let on = self.settings.seguir;
+        let ayuda = if on { "Seguir: la vista corre con el cabezal mientras suena (si te mueves con la rueda o arrastrando, espera un momento y vuelve). Toca para quitarlo y moverte libre" } else { "Sin seguir: la vista se queda donde la dejes mientras suena. Toca para que vuelva a correr con el cabezal" };
+        if ui.add(egui::Button::selectable(on, "Seguir")).on_hover_text(ayuda).clicked() {
+            self.settings.seguir = !on;
+            self.save_settings();
+            if self.settings.seguir {
+                // vuelve a buscar el cabezal ya mismo
+                self.pl_manual = -100.0;
+            }
+        }
+    }
+
     pub(super) fn playlist_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
             ui.label(RichText::new("Playlist").strong());
+            self.boton_seguir(ui);
+            let tij = self.pl_tijera;
+            if ui.add(egui::Button::selectable(tij, "Cortar")).on_hover_text("Tijera: toca un clip de audio o de automatización para cortarlo justo ahí (con el imán o la rejilla). Mientras está puesta los clips no se arrastran; la vista se sigue moviendo con la rueda").clicked() {
+                self.pl_tijera = !tij;
+                self.msg = if self.pl_tijera { "Tijera puesta: toca un clip donde lo quieras cortar.".into() } else { "Tijera quitada: los clips se vuelven a mover.".into() };
+            }
             ui.label(RichText::new("REJILLA").small().color(DIM));
             let names = [(0, "Imán"), (spb(), "Compás"), (spt(), "Tiempo"), (1, "1/16")];
             let cur = names.iter().find(|n| n.0 == self.snap_steps).map(|n| n.1).unwrap_or("…");
@@ -1911,9 +1935,13 @@ impl StudioApp {
             let izq = vista.left() + tn;
             let ancho_util = (vista.right() - izq).max(50.0);
             let punto = izq + ancho_util / 3.0;
+            // la rueda del mouse (o el panel táctil) también cuenta como mover a mano
+            if resp.hovered() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))) {
+                self.pl_manual = ui.input(|i| i.time);
+            }
             let movida_a_mano = ui.input(|i| i.time) - self.pl_manual < 2.5;
             let tocando = resp.dragged() || ui.input(|i| i.pointer.any_down()) || movida_a_mano || self.pl_vel != Vec2::ZERO;
-            if !tocando && (x > punto || x < izq) {
+            if self.settings.seguir && !tocando && (x > punto || x < izq) {
                 // desplazamiento horizontal (desde el borde izquierdo del lienzo) que deja el cabezal en el tercio
                 self.pl_seguir = Some((x - rect.left()) - tn - ancho_util / 3.0);
                 ui.ctx().request_repaint();
@@ -2122,6 +2150,51 @@ impl StudioApp {
             self.pl_drag = None;
             self.undo();
         }
+        // ---------- tijera: tocar un clip de audio o de automatización lo corta ahí ----------
+        let mut cortado = false;
+        if self.pl_tijera {
+            let punto = |this: &Self, x: f32| -> u32 {
+                let sf = ((x - org.x) / spx).max(0.0);
+                if this.snap_steps == 0 {
+                    this.iman(spx, &[], true, true).punto(sf)
+                } else {
+                    let g = this.snap_steps.max(1);
+                    (sf as u32 + g / 2) / g * g
+                }
+            };
+            if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| ui.clip_rect().contains(*p) && !arriba(*p)) {
+                if let Some((_, _, r)) = hit(self, p).filter(|h| h.0 != Kind::Pat) {
+                    let x = org.x + punto(self, p.x) as f32 * spx;
+                    if x > r.left() && x < r.right() {
+                        // línea del corte: dónde va a quedar partido el clip
+                        painter.vline(x, r.y_range(), Stroke::new(1.5, Color32::WHITE));
+                        painter.circle_filled(Pos2::new(x, r.top() + 3.0), 3.0, Color32::WHITE);
+                    }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+            }
+            if resp.clicked() {
+                if let Some(p) = resp.interact_pointer_pos().filter(|p| !arriba(*p)) {
+                    if let Some((k, i, _)) = hit(self, p).filter(|h| h.0 != Kind::Pat) {
+                        cortado = true;
+                        let id = self.id_de_clip(k, i);
+                        let st = punto(self, p.x);
+                        self.snap();
+                        let ok = if k == Kind::Audio { self.dividir_audio(id, st) } else { self.dividir_auto(id, st) };
+                        if ok {
+                            self.cambios = true;
+                            self.send();
+                            self.msg = "Clip cortado. Ctrl+Z lo deshace · toca «Cortar» otra vez para volver a mover clips.".into();
+                        } else {
+                            self.hist.pop();
+                        }
+                    } else if hit(self, p).is_some() {
+                        cortado = true;
+                        self.msg = "Los clips de patrón no se cortan (duran lo que su patrón).".into();
+                    }
+                }
+            }
+        }
         // tecla de mover la vista (Espacio) apretada: arrastrar mueve la vista en vez de editar
         let mano_abajo = self.mano.is_some() && self.atajo("mano").is_some_and(|a| ui.input(|i| a.abajo(i)));
         if mano_abajo && resp.hovered() && !self.pl_paneo {
@@ -2173,6 +2246,8 @@ impl StudioApp {
                     self.pl_paneo = true;
                     self.pl_paneo_h = false;
                     self.pl_vel = Vec2::ZERO;
+                } else if self.pl_tijera && hit(self, pos).is_some() {
+                    // con la tijera los clips no se arrastran: se cortan con un toque
                 } else if let Some((k, i, _)) = hit(self, pos).filter(|h| !movil && self.clips_elegidos().len() > 1 && self.clips_elegidos().contains(&(h.0, h.1))) {
                     // agarrar uno de los clips elegidos: se mueven todos juntos
                     let _ = (k, i);
@@ -2616,7 +2691,7 @@ impl StudioApp {
                 self.send();
             }
         }
-        if resp.clicked() && !mano_abajo && !toque_largo {
+        if resp.clicked() && !mano_abajo && !toque_largo && !cortado {
             if let Some(pos) = resp.interact_pointer_pos() {
                 self.pl_menu = None;
                 self.pl_barra = None;

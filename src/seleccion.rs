@@ -60,7 +60,7 @@ impl StudioApp {
     }
 
     /// Parte un clip de automatización en dos en el paso `step`: la curva sigue igual en las dos partes.
-    fn dividir_auto(&mut self, id: u32, step: u32) -> bool {
+    pub(super) fn dividir_auto(&mut self, id: u32, step: u32) -> bool {
         let Some(a) = self.p.autos.iter().find(|a| a.id == id).cloned() else { return false };
         if step <= a.start || step >= a.start + a.len {
             return false;

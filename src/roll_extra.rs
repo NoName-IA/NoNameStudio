@@ -15,7 +15,7 @@ impl StudioApp {
     }
 
     /// El Piano Roll ocupa toda la pantalla (en el teléfono y en la PC). En la PC,
-    /// cerrar la zona de abajo (F6 otra vez) también lo cierra.
+    /// cerrar la zona de abajo (F2 otra vez) también lo cierra.
     pub(super) fn roll_es_completo(&self) -> bool {
         self.view == View::Roll && (self.plat.mobile || self.ver_vista)
     }
@@ -64,6 +64,8 @@ impl StudioApp {
                 }
                 ui.add_space(8.0);
                 ui.label(RichText::new(self.cur_pat().name.clone()).strong().size(14.0)).on_hover_text("Patrón que editas");
+                ui.add_space(8.0);
+                self.boton_seguir(ui);
                 ui.add_space(12.0);
                 // zoom a la derecha
                 if !self.plat.mobile {

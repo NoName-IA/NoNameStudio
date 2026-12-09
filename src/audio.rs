@@ -84,6 +84,7 @@ pub fn start(proj: Project, status: Arc<Status>, salida: &str, buffer: u32) -> R
         engine: Engine,
         rx: std::sync::mpsc::Receiver<Cmd>,
         scratch: Vec<f32>,
+        sr: f32,
     }
     impl Filler {
         fn fill(&mut self, frames: usize) -> &[f32] {
@@ -94,13 +95,15 @@ pub fn start(proj: Project, status: Arc<Status>, salida: &str, buffer: u32) -> R
                 self.scratch.resize(frames * 2, 0.0);
             }
             self.engine.render(&mut self.scratch[..frames * 2]);
+            // MixEngine suma sus platos encima (no hace nada si no se usa)
+            crate::dj::mezclar(&mut self.scratch[..frames * 2], self.sr);
             &self.scratch[..frames * 2]
         }
     }
     let (ttx, trx) = channel();
     let mut engine = Engine::new(sr as f32, proj, status.clone());
     engine.set_trash(ttx);
-    let mut filler = Filler { engine, rx, scratch: vec![0.0; 8192] };
+    let mut filler = Filler { engine, rx, scratch: vec![0.0; 8192], sr: sr as f32 };
     let caido = status.clone();
     let err = move |e: cpal::Error| {
         eprintln!("audio: {e}");

@@ -1,6 +1,6 @@
 //! Piano Roll en la PC: panel lateral con la herramienta,
 //! las notas nuevas, acciones sobre las notas elegidas (o todas), la escala y más; y en la cabecera
-//! las pestañas de las vistas (F5…F8) y el zoom.
+//! las pestañas de las vistas (F1…F4) y el zoom.
 use super::*;
 
 /// Título de una sección del panel lateral.

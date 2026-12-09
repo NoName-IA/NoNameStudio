@@ -70,6 +70,8 @@ use instrumentos_ui::{NavInst, ParaQue};
 mod roll_lateral;
 #[path = "vistas_ui.rs"]
 mod vistas_ui;
+#[path = "mixengine_ui.rs"]
+mod mixengine_ui;
 #[path = "movimiento.rs"]
 mod movimiento;
 use vistas_ui::AnimVistas;
@@ -339,6 +341,10 @@ pub struct StudioApp {
     pl_paneo: bool,
     pl_vel: Vec2,
     pl_manual: f64,
+    /// tijera de la playlist: tocar un clip lo corta ahí
+    pl_tijera: bool,
+    /// cuándo se movió el Piano Roll a mano (rueda o botón del medio)
+    roll_manual: f64,
     /// paneo solo de lado (empezó en la regla de compases)
     pl_paneo_h: bool,
     /// portapapeles de la playlist, toque en curso (teléfono), barrita de acciones y último toque (doble toque)
@@ -436,8 +442,12 @@ pub struct StudioApp {
     roll_escuchar: bool,
     /// PC: borrando notas con el botón derecho apretado
     roll_borrando: bool,
-    /// pestañas de las vistas: animación y si el último cambio fue con F5…F8
+    /// pestañas de las vistas: animación y si el último cambio fue con F1…F4
     anim_vistas: AnimVistas,
+    /// MixEngine (F5): mezclar como DJ
+    mix: mixengine_ui::MixEngine,
+    /// prueba (NN_MIX): poner a sonar el plato A apenas cargue
+    mix_auto_tocar: bool,
     teclas_int: TeclasInt,
     /// generador de progresiones de acordes
     prog: progresiones::Progresion,
@@ -548,7 +558,7 @@ impl StudioApp {
         let sel_ch = p.channels.iter().find(|c| c.inst.melodic()).unwrap_or(&p.channels[0]).id;
         let msg = match &audio_err {
             None if plat.mobile => "Listo.".to_string(),
-            None => "Listo. Espacio: reproducir · Enter: PAT/SONG · F5 a F8: abrir o cerrar ventanas.".to_string(),
+            None => "Listo. Espacio: reproducir · Enter: PAT/SONG · F1 a F4: abrir o cerrar ventanas · F5: MixEngine.".to_string(),
             Some(e) => format!("Sin audio: {e}"),
         };
         let (tune_tx, tune_rx) = mpsc::channel();
@@ -689,6 +699,8 @@ impl StudioApp {
             pl_paneo: false,
             pl_vel: Vec2::ZERO,
             pl_manual: -100.0,
+            pl_tijera: false,
+            roll_manual: -100.0,
             pl_paneo_h: false,
             tecla_captura: None,
             pl_copia: None,
@@ -743,6 +755,8 @@ impl StudioApp {
             roll_escuchar: true,
             roll_borrando: false,
             anim_vistas: AnimVistas::default(),
+            mix: Default::default(),
+            mix_auto_tocar: false,
             teclas_int: TeclasInt::default(),
             prog: progresiones::Progresion::default(),
             fantasmas_ocultos: Default::default(),
@@ -1519,7 +1533,24 @@ impl StudioApp {
             pads_visibles && this.atajo(id).is_some_and(|a| teclas::PADS_IDS.iter().any(|p| this.atajo(p) == Some(a)))
         };
         let t = |this: &Self, id: &str| this.tecla(ctx, id) && !tecla_de_pad(this, id);
-        // las ventanas (F5…) andan aunque estés escribiendo
+        // F5: entrar o salir de MixEngine; adentro, sus teclas reemplazan a las del estudio
+        if self.tecla(ctx, "mixengine") {
+            self.alternar_mix();
+        }
+        if self.mix.abierto {
+            // F1…F4 salen de MixEngine y abren esa ventana del estudio
+            for (id, v) in [("rack", View::Rack), ("roll", View::Roll), ("mixer", View::Mixer), ("pads", View::Pads)] {
+                if self.tecla(ctx, id) {
+                    self.alternar_mix();
+                    self.ver_vista = false;
+                    self.alternar_vista(v);
+                    return;
+                }
+            }
+            self.mix_teclas(ctx);
+            return;
+        }
+        // las ventanas (F1…) andan aunque estés escribiendo
         for (id, v) in [("rack", View::Rack), ("roll", View::Roll), ("mixer", View::Mixer), ("pads", View::Pads)] {
             if t(self, id) {
                 self.alternar_vista(v);
@@ -3094,7 +3125,12 @@ impl StudioApp {
                     let x = gx + ls * cw;
                     let col = if sonando_aqui.is_some() || self.cab_anim[1].is_some() { ACCENT2 } else { ACCENT2.gamma_multiply(0.45) };
                     painter.vline(x, rect.top()..=rect.bottom(), Stroke::new(2.0, col));
-                    if sonando_aqui.is_some() && self.roll_drag.is_none() && self.roll_velocity_drag.is_none() && self.roll_marco.is_none() {
+                    // la rueda del mouse sobre el Piano Roll frena el seguimiento un momento
+                    if ui.rect_contains_pointer(ui.clip_rect()) && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) || i.pointer.middle_down()) {
+                        self.roll_manual = ui.input(|i| i.time);
+                    }
+                    let roll_a_mano = ui.input(|i| i.time) - self.roll_manual < 2.5;
+                    if self.settings.seguir && !roll_a_mano && sonando_aqui.is_some() && self.roll_drag.is_none() && self.roll_velocity_drag.is_none() && self.roll_marco.is_none() {
                         let izq = rect.left() + vp.min.x + KW;
                         let ancho = (vp.width() - KW).max(50.0);
                         if x < izq || x > izq + ancho * 0.85 {
@@ -3809,7 +3845,7 @@ barras", FontId::proportional(9.0), Color32::from_gray(90));
             let tabs: &[(View, &str)] = if compact {
                 &[(View::Playlist, "Playlist"), (View::Rack, "Channel Rack"), (View::Roll, "Piano Roll"), (View::Mixer, "Mixer"), (View::Pads, "Pads")]
             } else {
-                &[(View::Rack, "Channel Rack  F5"), (View::Roll, "Piano Roll  F6"), (View::Mixer, "Mixer  F7"), (View::Pads, "Pads  F8")]
+                &[(View::Rack, "Channel Rack  F1"), (View::Roll, "Piano Roll  F2"), (View::Mixer, "Mixer  F3"), (View::Pads, "Pads  F4")]
             };
             for &(v, n) in tabs {
                 let activa = self.view == v || (!compact && v == View::Rack && self.view == View::Playlist);
@@ -3836,10 +3872,13 @@ barras", FontId::proportional(9.0), Color32::from_gray(90));
                     }
                 }
             }
+            if compact && pestana_metal(ui, false, "MixEngine", 0.0).clicked() {
+                self.alternar_mix();
+            }
         });
     }
 
-    /// Pestaña o tecla F5/F6/F7/F8: si esa vista ya está abierta abajo, se cierra la zona (en la PC);
+    /// Pestaña o tecla F1/F2/F3/F4: si esa vista ya está abierta abajo, se cierra la zona (en la PC);
     /// si no, se abre con esa vista.
     fn alternar_vista(&mut self, v: View) {
         // con las teclas el cambio es instantáneo (sin animación)
@@ -4111,6 +4150,7 @@ impl eframe::App for StudioApp {
         if self.rec.is_some() || self.tune_busy > 0 {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
+        self.mix_prueba();
         self.shortcuts(&ctx);
         self.run_autotest(&ctx);
         // vúmetros con caída suave
@@ -4155,7 +4195,13 @@ impl eframe::App for StudioApp {
             egui::Panel::top("vistas").frame(Frame::new().fill(Color32::from_gray(13)).inner_margin(Margin::symmetric(0, 5))).show(ui, |ui| self.barra_vistas(ui));
         }
         let opacidad = self.opacidad_vista(&ctx);
-        if roll_full {
+        if self.mix.abierto {
+            // MixEngine usa toda la ventana (en la PC queda la franja de las vistas arriba)
+            egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::same(if compact { 4 } else { 8 }))).show(ui, |ui| {
+                ui.multiply_opacity(opacidad);
+                self.mixengine(ui)
+            });
+        } else if roll_full {
             egui::CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ui, |ui| {
                 ui.multiply_opacity(opacidad);
                 self.roll(ui)

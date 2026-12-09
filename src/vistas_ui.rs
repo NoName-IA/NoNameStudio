@@ -1,7 +1,7 @@
-//! Pestañas de las vistas en la PC (Playlist · Channel Rack F5 · Piano Roll F6 · Mixer F7 · Pads F8):
+//! Pestañas de las vistas en la PC (Playlist · Channel Rack F1 · Piano Roll F2 · Mixer F3 · Pads F4 · MixEngine F5):
 //! siempre en el mismo lugar (arriba de todo), también con el Piano Roll a pantalla completa.
 //! Al cambiar de vista, la pastilla blanca se desliza hasta la pestaña nueva y el contenido aparece
-//! con un fundido corto (solo al hacer clic: con las teclas F5…F8 el cambio es instantáneo).
+//! con un fundido corto (solo al hacer clic: con las teclas F1…F4 el cambio es instantáneo).
 use super::*;
 
 /// Duración del deslizamiento de la pastilla y del fundido del contenido (segundos).
@@ -28,6 +28,9 @@ pub(super) struct AnimVistas {
 impl StudioApp {
     /// Qué pestaña está activa: 0 Playlist, 1 Channel Rack, 2 Piano Roll, 3 Mixer, 4 Pads.
     fn vista_activa(&self) -> usize {
+        if self.mix.abierto {
+            return 5;
+        }
         if self.roll_es_completo() {
             return 2;
         }
@@ -56,18 +59,19 @@ impl StudioApp {
 
     /// Franja de las pestañas (PC).
     pub(super) fn barra_vistas(&mut self, ui: &mut Ui) {
-        let vistas: [(&str, &str); 5] = [("Playlist", ""), ("Channel Rack", "F5"), ("Piano Roll", "F6"), ("Mixer", "F7"), ("Pads", "F8")];
+        let vistas: [(&str, &str); 6] = [("Playlist", ""), ("Channel Rack", "F1"), ("Piano Roll", "F2"), ("Mixer", "F3"), ("Pads", "F4"), ("MixEngine", "F5")];
         let ahora = ui.input(|i| i.time);
-        // botones del pulgar del mouse: adelante = vista siguiente, atrás = anterior (entre F5 y F8, dando la vuelta)
+        // botones del pulgar del mouse: adelante = vista siguiente, atrás = anterior (entre F1 y F5,
+        // MixEngine incluido, dando la vuelta)
         let (atras, adelante) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if atras || adelante {
             let actual = self.vista_activa();
             let sig = match (actual, adelante) {
-                // desde la Playlist sola: adelante abre Channel Rack (F5), atrás abre Pads (F8)
+                // desde la Playlist sola: adelante abre Channel Rack (F1), atrás abre MixEngine (F5)
                 (0, true) => 1,
-                (0, false) => 4,
-                (a, true) => a % 4 + 1,
-                (a, false) => (a + 2) % 4 + 1,
+                (0, false) => 5,
+                (a, true) => a % 5 + 1,
+                (a, false) => (a + 3) % 5 + 1,
             };
             self.ir_a_vista(sig, ahora);
         }
@@ -138,6 +142,7 @@ impl StudioApp {
                 }
                 let ayuda = match i {
                     0 => "Solo la Playlist (cierra la zona de abajo)".to_string(),
+                    5 => "MixEngine (F5): mezcla canciones en vivo con dos platos".to_string(),
                     _ => format!("{n} ({k})"),
                 };
                 if resp.on_hover_text(ayuda).clicked() && i != activa {
@@ -164,6 +169,15 @@ impl StudioApp {
     fn ir_a_vista(&mut self, i: usize, ahora: f64) {
         self.roll_menu = None;
         self.anim_vistas.fundido = Some(ahora);
+        if i == 5 {
+            if !self.mix.abierto {
+                self.alternar_mix();
+            }
+            return;
+        }
+        if self.mix.abierto {
+            self.alternar_mix();
+        }
         if i == 0 {
             self.ver_vista = false;
             return;

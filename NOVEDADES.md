@@ -6,6 +6,110 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.15
+
+### MixEngine más cómodo
+- La lista de canciones de abajo ahora ocupa casi la mitad de la pantalla, para ver muchas más canciones a la vez.
+- Íconos nuevos en la lista: las carpetas llevan su carpetita y cada canción un disquito con la etiqueta del color de su formato (mp3, wav, flac, m4a, ogg). Si la canción está en un plato, el aro toma el color de ese plato y gira mientras suena.
+- Arrastra una canción de la lista a un plato (o a su onda de arriba) para cargarla ahí, o a la cola de AutoMix para sumarla al final. Lo que tienes debajo se ilumina mientras la llevas.
+- El volumen de cada plato arranca en 50 %, que es la canción tal como viene. De ahí lo puedes subir hasta 100 % (el doble).
+- Al poner el ratón en la mezcla (ondas, giradiscos, perillas, deslizadores y crossfader) el cursor es una mano, no la cruz de mover.
+- El giradiscos ahora es un vinilo: surcos finos, brillo de luz y la etiqueta del color del plato girando en el centro.
+- Botón chiquito «0» debajo de la velocidad: la devuelve a la normal poco a poco. La velocidad arranca con rango de ±16 % y ahora llega a ±25 % y ±100 %.
+
+### Pads
+- Todo el plato y el mezclador entran enteros en la pantalla, sin barras para desplazarse: las perillas, los volúmenes y los pads se acomodan al alto que haya.
+- Pads nuevos de goma, con los grises de NoName Studio: cada uno tiene una línea de luz tenue del color del plato, su número en la esquina y, al encenderse, se llena de rojo (A) o cian (B) y brilla alrededor. Al apretarlo se hunde un poco.
+- La columna de grupos marca el elegido con una barra del color del plato del lado de los pads.
+- Fila del bucle nueva, en grupos de botones pegados que llenan todo el ancho: largo del bucle (‹ 4 ›), Entrada y Salida, y el salto (« 4 »). Con un bucle puesto, el largo se enciende y una rayita muestra por dónde va dentro del bucle.
+- Ocho grupos en una columna en el borde de afuera de cada plato: Cues, Bucles, Rolls, Slicer, Cuadrícula, Scratch, Sampler y Partes. Tocas uno y los 8 pads cambian a ese grupo. El giradiscos y la velocidad quedan hacia adentro, junto al mezclador.
+- Los saltos pasan a la fila del bucle: los botones « y » saltan para atrás o para adelante los tiempos del medio (de ½ a 16; clic en el número para cambiarlo).
+- Rolls (tartamudeo): mientras mantienes el pad se repite un trozo cortito de la canción, de 1/32 a 4 tiempos, empezando justo en el trozo donde va; al soltarlo, la canción sigue donde habría ido. Ya no cambian el largo del bucle.
+- Cuadrícula: 4 pautas que parten cada compás en trozos de 1/4 de tiempo y los reordenan al ritmo, para que la canción se remezcle sola. Tocar la misma pauta otra vez la apaga y la canción vuelve a sonar normal, sin haber perdido su lugar.
+- Scratch: 16 scratches en dos páginas (Baby, Flares, Backspin, Cuts, Disco, Chirp Flare y más). El plato los hace solo al ritmo de la canción, abriendo y cerrando el crossfader, y al terminar sigue donde habría ido.
+- Sampler: 8 pads con sonidos para tirar encima de la mezcla (bocina, sirena, láser, impacto, bombo, aplauso, platillo y subida). Tocarlo otra vez lo calla, y si arrastras una canción de la lista a un pad, ese pad pasa a tener esa canción.
+
+### Plato
+- Botón «···» en la cabeza de cada plato con: Clonar el otro plato (la misma canción, en el mismo lugar y a la misma velocidad), Tono igual al otro plato (sube o baja los semitonos para que las dos canciones combinen), Tono original, Repetir canción al terminar, Deshacer carga (vuelve la canción que había, donde iba) y Expulsar canción.
+- Cuando una canción termina, darle play la vuelve a empezar desde el principio.
+- En los últimos 30 segundos, el tiempo que le queda a la canción parpadea en rojo.
+- Nuevo grupo de pads Slicer: los 8 tiempos donde va la canción quedan en los 8 pads; mantén uno para repetir ese tiempo y al soltarlo la canción sigue donde habría ido.
+- En la lista, las canciones que ya sonaron en la sesión salen más apagadas y dicen «ya sonó».
+
+- Clic derecho en un pad de Cues lo borra sin saltar ni hacer sonar nada. Los pads solo se aprietan con el botón izquierdo.
+- Botón cuadrado ■ al lado de CUE: para la canción y la deja al principio.
+- CUE arreglado: si la canción suena, vuelve al cue y se queda quieta (antes a veces movía el cue a donde iba la canción). Quieta, marca el cue donde estás y suena mientras lo mantienes; al soltar vuelve al cue.
+- Debajo del crossfader quedan solo dos botones: «Curva» (Suave para mezclar, Corte para scratch; un clic cambia) y «Audífonos», un menú con la explicación, «Dividir salida» y qué plato va a los audífonos.
+
+### Carpetas
+- Escucha previa: en la lista de canciones, toca el disquito de una canción para oír cómo suena desde el principio (el disco gira y un aro muestra cuánto va). Otro toque la calla y la vuelve al principio. No pasa por el crossfader ni queda en la grabación; con «Dividir salida» suena solo en los audífonos.
+- Si sueltas o cargas una canción en un plato que está sonando, sale un aviso «¿Sustituirla?» con Sí y No (Enter / Esc). El plato sigue sonando hasta que elijas.
+- Las carpetas que eliges con «Otra carpeta…» quedan guardadas en la lista de la izquierda; con clic derecho se quitan de la lista (no se borra nada).
+- Íconos de carpeta en gris, como el resto de NoName Studio.
+
+### Transición automática
+- Botón «Transición» arriba (o la tecla T): con una canción sonando y otra cargada en el otro plato, la app hace el cambio como un DJ. Pone la nueva al mismo tempo, la hace entrar justo al empezar un compás y mueve sola el crossfader, los graves, el filtro y el eco. Mientras tanto ves moverse las perillas. Otro toque la cancela y deja todo como estaba.
+- Arriba, en la caja «Transición», eliges el estilo (Suave, con cambio de graves a la mitad; Filtro; Eco; Corte) y cuántos compases dura (1, 2, 4 u 8), y el botón «Mezclar» se va llenando mientras mezcla.
+- Al terminar la transición (o un cruce de AutoMix), la velocidad de la canción nueva vuelve despacio a la normal; antes se quedaba más rápida o más lenta.
+- Si mueves el crossfader a mano durante la transición, mandas tú: se cancela y todo queda como estaba. Si a la canción que sale le queda poco, la transición se acorta para terminar antes del final. AutoMix espera a que termine la transición.
+
+### Arriba en MixEngine
+- La barra de arriba queda más limpia: sin el botón AutoMix (está abajo, junto a la cola) y sin «Volver al estudio» (para eso están las pestañas y F5).
+- «Grabar mezcla» nuevo: una cápsula con el punto rojo; mientras graba, el punto late, dice REC y corre el tiempo.
+- Los botones del pulgar del ratón (atrás y adelante) ahora pasan también por MixEngine, igual que por las demás vistas.
+
+### Más efectos
+- Cuatro efectos nuevos en cada plato: Phaser (remolino que gira cada 8 tiempos), Ping-pong (eco que salta de izquierda a derecha), Wah (el sonido «habla» en cada tiempo) y Ruido (barrido de ruido que sube en 8 tiempos, para las subidas antes de un drop).
+- La fila de efectos tiene dos páginas: la flechita del final cambia de página y muestra un punto si hay efectos prendidos en la otra.
+
+### MixEngine y tu canción
+- Botón «Tu canción» arriba (y «Cargar tu canción del estudio» en el menú «···» del plato): pone la canción de tu Playlist en un plato, tal como saldría al exportarla, para compararla con una canción de referencia (volumen, graves, tempo) o ver si mezcla bien.
+- «Llevar al estudio» en el menú «···» del plato: manda la canción, o solo el bucle que tengas puesto, a una pista nueva de la Playlist ya ajustada a tu tempo, o a un NN Sampler nuevo para tocarlo con los pads. Si separaste la canción en partes, también puedes llevar solo la voz, la batería, el bajo o lo demás.
+- La mezcla que grabas cae sola en una pista nueva de la Playlist (Ctrl+Z la quita), además del WAV.
+
+### Efectos y teclas
+- Dos efectos nuevos por plato: Filtro (abre y cierra cada 4 tiempos) y Cortar (corta el sonido al ritmo, a 1/2, 1/4 o 1/8 de tiempo).
+- Espacio pone play o pausa al plato que tiene el ratón encima, en cualquier parte de ese plato o de su onda.
+- Con el ratón sobre un plato, las teclas 1 a 8 son sus cues: si el cue está vacío lo marcan y si ya está, saltan ahí.
+- Con AutoMix encendido ya puedes pausar: queda quieto hasta que le vuelvas a dar play.
+- Un plato pausado solo vuelve a sonar con el botón de play o con Espacio encima de ese plato: Espacio fuera de los platos no hace nada, y los cues, el bucle y el slicer ya no lo arrancan solos (solo lo llevan a ese lugar). Si lo paras con CUE, AutoMix tampoco lo vuelve a arrancar.
+
+## 1.3.14
+
+### MixEngine con cara nueva
+- Diseño más limpio: barra fina arriba con reloj, vúmetro del master, AutoMix, Grabar y volumen general.
+- El plato A va en rojo eléctrico y el B en cian eléctrico: ondas, giradiscos, botones encendidos, pads y crossfader.
+- Cada plato: título y artista a la izquierda, tiempo que queda y BPM grande a la derecha, la canción entera en una franja (salta con un toque y parpadea en los últimos 30 segundos).
+- La velocidad va en el borde de afuera, el giradiscos grande con CUE · PLAY · SYNC debajo, y hacia el centro el bucle, los efectos, los interruptores y los pads.
+- El mezclador del medio pone las perillas de A y B frente a frente, con los volúmenes y sus vúmetros juntos.
+- Abajo, el navegador: carpetas a la izquierda, canciones en columnas (título, artista, BPM, tono, duración) con botones A, B y + en cada fila, y la cola de AutoMix a la derecha. Doble clic en una canción la carga en el plato que no está sonando.
+
+## 1.3.13
+
+### MixEngine (F5)
+- Un espacio nuevo para mezclar canciones en vivo, como DJ: entra con F5 o con la pestaña «MixEngine» de arriba (en el teléfono, la última pestaña). F5 otra vez o «Volver al estudio» te regresa.
+- Dos platos, A y B, con las ondas de las dos canciones corriendo arriba, una sobre otra, con la rejilla de tiempos, los cues y el bucle marcados. Arrastra la onda para moverte o hacer scratch; Ctrl + rueda la acerca o la aleja.
+- Al cargar una canción se calcula sola su velocidad (BPM), su tonalidad (con la notación de rueda, por ejemplo 8A) y dónde cae el primer golpe.
+- Cada plato tiene giradiscos (scratch con «Vinilo», o empujar el tempo sin él), CUE, Play, SYNC (toma el tempo del otro plato y cae en el mismo lugar del compás), velocidad de ±8, ±16 o ±50 %, «Tono fijo», cambio de tono en semitonos, Slip, Reversa y Freno.
+- Pads con cuatro modos: Cues (8 por canción), Bucles (de 1/4 a 32 tiempos), Saltos (de medio tiempo a 16) y Partes: separa la canción en voz, batería, bajo y lo demás, y prende o apaga cada una («Solo voz», «Sin voz», «Solo ritmo»…).
+- Bucles a mano (Entrada / Salida), mitad y doble, y efectos por plato: Eco, Flanger, Reverb y Crusher, cada uno con su cantidad.
+- Mezclador: ganancia, ecualizador de 3 bandas con corte, filtro de una perilla, volumen con vúmetro, pre-escucha por audífonos, crossfader con curva suave o de corte y «Dividir salida» (con un cable en Y, el master por un lado y los audífonos por el otro).
+- Abajo, las canciones de tus carpetas con buscador: «A» o «B» para cargar, doble clic al plato libre, «+ Cola» para AutoMix.
+- AutoMix: con la cola llena mezcla solo; cuando a la canción le quedan unos segundos entra la siguiente en sync y el crossfader pasa despacio. El largo del cruce se elige en la pestaña de la cola.
+- «Grabar mezcla» guarda lo que sale del master en un WAV en tu carpeta de exportar.
+- Teclas: Q, W y E (Play, Cue y Sync del plato A); I, O y P (los del B); flechas izquierda y derecha para el crossfader.
+
+### Teclas de las ventanas
+- Channel Rack, Piano Roll, Mixer y Pads ahora van con F1, F2, F3 y F4. F5 abre MixEngine.
+- Renombrar la pista elegida pasa a Shift+F2. Todas se pueden cambiar en Ajustes > Teclas.
+
+### Moverte por la canción
+- Botón «Seguir» arriba en la Playlist y en el Piano Roll: puesto (como siempre), la vista corre con el cabezal mientras suena; quitado, la vista se queda donde la dejes y te mueves libre.
+- Con «Seguir» puesto, la rueda del mouse también te deja mirar otra parte mientras suena: la vista espera un momento y después vuelve al cabezal (antes solo lo hacía al arrastrar).
+
+### Cortar
+- Botón «Cortar» en la Playlist: una tijera que corta un clip de audio o de automatización justo donde lo tocas (con el imán o la rejilla). Una línea muestra dónde va a quedar el corte. Mientras está puesta los clips no se arrastran, pero la vista se sigue moviendo con la rueda.
+
 ## 1.3.12
 
 ### Imán
