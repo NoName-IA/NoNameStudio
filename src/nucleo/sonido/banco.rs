@@ -8,7 +8,7 @@ use crate::engine::Ev;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::sync::{Arc, OnceLock};
 
-static BANCO: &[u8] = include_bytes!("../assets/banco/GeneralUser-GS.sf2");
+static BANCO: &[u8] = include_bytes!("../../../assets/banco/GeneralUser-GS.sf2");
 static FUENTE: OnceLock<Option<Arc<SoundFont>>> = OnceLock::new();
 
 /// El banco, leyéndolo si todavía no se leyó (tarda un momento: no llamar en el hilo de audio).

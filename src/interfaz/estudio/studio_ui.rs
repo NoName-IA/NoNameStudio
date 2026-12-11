@@ -918,6 +918,9 @@ impl StudioApp {
 
     pub(super) fn browser_roots(&self) -> Vec<(String, PathBuf)> {
         let mut v = vec![("Samples del proyecto".to_string(), media::samples_dir(&self.plat.data_dir)), ("Grabaciones".to_string(), self.plat.data_dir.join("audio"))];
+        // donde caen tus exportaciones y las mezclas grabadas en MixEngine (aunque cambies la
+        // carpeta en Ajustes siguen a mano)
+        v.push(("Mis exportaciones".to_string(), self.plat.export_dir.clone()));
         #[cfg(not(target_os = "android"))]
         {
             let home = std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_else(|_| ".".into());
@@ -943,7 +946,15 @@ impl StudioApp {
                 v.push((p.file_name().map(|n| format!("Favorito: {}", n.to_string_lossy())).unwrap_or_else(|| f.clone()), p));
             }
         }
-        v
+        // una misma carpeta sale una sola vez (si exportas al Escritorio: «Mis exportaciones · Escritorio»)
+        let mut sin_repetir: Vec<(String, PathBuf)> = Vec::with_capacity(v.len());
+        for (n, p) in v {
+            match sin_repetir.iter_mut().find(|(_, q)| *q == p) {
+                Some((m, _)) => *m = format!("{m} · {n}"),
+                None => sin_repetir.push((n, p)),
+            }
+        }
+        sin_repetir
     }
 
     fn browser_load(&mut self) {

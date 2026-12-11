@@ -382,13 +382,14 @@ pub fn compartir_archivo(ruta: &std::path::Path) {
             let uri = env.call_static_method("android/net/Uri", "fromFile", "(Ljava/io/File;)Landroid/net/Uri;", &[JValue::Object(&file)])?.l()?;
             let accion = env.new_string("android.intent.action.SEND")?;
             let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&accion)])?;
-            let tipo = env.new_string(if ruta.to_lowercase().ends_with(".mp3") { "audio/mpeg" } else { "audio/*" })?;
+            let minus = ruta.to_lowercase();
+            let tipo = env.new_string(if minus.ends_with(".mp3") { "audio/mpeg" } else if minus.ends_with(".mp4") { "video/mp4" } else { "audio/*" })?;
             env.call_method(&intent, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&tipo)])?;
             let extra = env.new_string("android.intent.extra.STREAM")?;
             env.call_method(&intent, "putExtra", "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;", &[JValue::Object(&extra), JValue::Object(&uri)])?;
             // FLAG_GRANT_READ_URI_PERMISSION
             env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(1)])?;
-            let titulo = env.new_string("Compartir canción")?;
+            let titulo = env.new_string(if minus.ends_with(".mp4") { "Compartir video" } else { "Compartir canción" })?;
             let elegir = env.call_static_method("android/content/Intent", "createChooser", "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;", &[JValue::Object(&intent), JValue::Object(&titulo)])?.l()?;
             env.call_method(&act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&elegir)])?;
             Ok(())

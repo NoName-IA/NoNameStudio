@@ -6,6 +6,67 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.18
+
+### Laboratorio de sonido (F6)
+- Arma tu propio instrumento uniendo módulos con cables: osciladores, LFO, envolventes, filtros, amplificador, mezclador, distorsión, eco, teclado y salida.
+- Arrastra desde una salida (derecha de cada módulo) hasta una entrada (izquierda) para conectar. Toca una entrada conectada para levantar el cable. La × o la tecla Supr quitan el módulo elegido.
+- Perillas: arrastra para ajustar, doble clic para volver al valor de fábrica.
+- 8 sonidos listos para empezar: Inicial, Bajo ácido, Pad que respira, Campana FM, Lead con vibrato, Pluck, Bombo sintético y Viento.
+- Tócalo con el teclado de abajo o con el de la PC (Z a M y Q a U; las flechas cambian de octava). Arriba a la derecha ves cómo suena.
+- Es un instrumento más del proyecto: «Abrir en el Piano Roll» para escribirle notas, y en el Channel Rack su botón «Laboratorio» te trae de vuelta. «Ordenar» acomoda los módulos del sonido a la salida.
+
+### Video para redes (F7)
+- Convierte tu canción en un video MP4 listo para historias, Reels, TikTok o YouTube.
+- Elige la canción (la del proyecto o cualquier audio), una portada, título y artista.
+- Elige qué parte va en el video: entera, 15, 30 o 60 s, o «A tu gusto»: en la barra con la forma de la canción arrastra el inicio y el fin, mueve el tramo entero, o escribe los tiempos (por ejemplo 1:05). «Ir a la parte más fuerte» lo lleva al coro.
+- 4 estilos que se mueven con la música: Portada, Círculo, Onda y Vinilo; 6 paletas de color; formato vertical, cuadrado u horizontal; puntitos de luz y fondo con la portada difuminada.
+- Mira cómo queda en vivo y escúchalo antes de crearlo. Si la canción viene del Piano Roll con letra, sale como karaoke.
+- Se guarda en tu carpeta de exportación (en el teléfono, en Películas › NoName Studio) y se puede compartir directo.
+
+### MixEngine
+- Buscador nuevo en la lista de canciones, bien a la vista, con lupa y × para borrar. Busca por título o artista (con o sin tildes) en la carpeta y en sus subcarpetas. Ctrl+F lo abre y Esc lo borra.
+- Sin carpeta elegida, la lista del medio queda vacía hasta que elijas una a la izquierda.
+- Las filas ya no tienen los botones «A B +»: arrastra la canción a un plato o a la cola, haz doble clic para cargarla en el plato que no suena, o usa el clic derecho (en el teléfono, tócala). Las que están en la cola llevan su número.
+- AutoMix: un botón pasa a la cola todas las canciones que se ven en la lista (la carpeta entera o lo que encontraste) y, si ya están, las quita. También hay «Vaciar».
+- La transición se mudó al mezclador, justo debajo del crossfader (que es lo que mueve). Muestra de qué plato a cuál va (A → B), el tipo y cuánto dura, y se llena mientras mezcla. La flechita de al lado elige el tipo.
+- Audífonos: un toque divide la salida (parlantes por la izquierda, audífonos por la derecha), manda a los audífonos la próxima canción y abre un panel con el dibujo del cable en Y. Ahí mismo eliges qué plato escuchas, la mezcla con el master y el volumen.
+
+## 1.3.17
+
+### MixEngine y el estudio, más unidos
+- Si pusiste tu canción del estudio en un plato y después la cambias, el plato lo avisa: «Cambió en el estudio · actualizar». Tócalo y se prepara otra vez, sigue desde donde iba, a la misma velocidad, con sus cues y sonando si estaba sonando.
+- Al llevar una canción entera de un plato a la Playlist, su primer golpe cae justo al empezar un compás, así queda en la cuadrícula de tu proyecto (antes podía quedar corrida).
+
+### Carpetas
+- Nuevo lugar «Mis exportaciones» en la lista de carpetas, en el estudio y en MixEngine: ahí están tus canciones exportadas y las mezclas grabadas, aunque cambies la carpeta en Ajustes.
+- Si una carpeta sale dos veces (por ejemplo, si exportas al Escritorio) ahora aparece una sola vez, con los dos nombres.
+
+### BPM y tono que no se olvidan
+- MixEngine recuerda el BPM, el tono y la duración de cada canción, también al cerrar la app.
+- Al abrir una carpeta, las canciones que todavía no conoce se analizan solas en segundo plano (arriba de la lista ves «Analizando 3/40»). Las columnas BPM y Tono se van llenando sin tener que cargar cada canción en un plato.
+- Si cambias un archivo de música, se vuelve a analizar.
+
+### Por dentro
+- El código quedó ordenado en dos partes: el núcleo (lo que suena, guarda y analiza) y la interfaz (lo que ves). El README explica todo.
+
+## 1.3.16
+
+### Transición nueva
+- Arriba queda solo el botón «Transición» y, al lado, una bolita: tócala para ver todos los tipos de transición y cuánto dura (1, 2, 4 u 8 compases).
+- Once tipos: Suave, Filtro, Eco, Ping-pong, Reverb, Barrido, Tartamudeo, Cortes, Subida, Freno y Corte. Pasa el ratón sobre cada uno para ver cómo suena.
+- Todas van al compás: la canción nueva entra al empezar un compás y queda en el mismo lugar del compás que la que sale (no solo en el mismo tiempo), y los cambios (graves, efectos, el final) caen siempre al empezar un compás.
+- Mientras mezcla, la fila de efectos del plato que sale muestra la página con el efecto que se está usando, para que lo veas moverse.
+
+### Efectos al ritmo
+- Eco y Ping-pong siguen la velocidad del plato: si subes o bajas el tempo, las repeticiones siguen cayendo en el tiempo (antes se corrían).
+- Filtro, Flanger, Phaser y Wah se mueven con los tiempos de la canción, no con un reloj aparte: empiezan siempre en el compás y dos platos en sync se mueven juntos.
+
+### Clics más firmes
+- Los pads de Cues, Bucles y Partes responden al apretar, como los de Scratch y Sampler. Antes respondían al soltar y, si los mantenías un rato o corrías un poco el dedo, no hacían nada.
+- Play / pausa responde al apretar, para que la canción entre justo en el golpe.
+- El giradiscos agarra el disco apenas lo tocas (en modo vinilo se queda quieto bajo la mano); antes había que moverlo unos píxeles para que respondiera.
+
 ## 1.3.15
 
 ### MixEngine más cómodo

@@ -31,6 +31,12 @@ impl StudioApp {
         if self.mix.abierto {
             return 5;
         }
+        if self.lab.abierto {
+            return 6;
+        }
+        if self.video.abierto {
+            return 7;
+        }
         if self.roll_es_completo() {
             return 2;
         }
@@ -59,19 +65,19 @@ impl StudioApp {
 
     /// Franja de las pestañas (PC).
     pub(super) fn barra_vistas(&mut self, ui: &mut Ui) {
-        let vistas: [(&str, &str); 6] = [("Playlist", ""), ("Channel Rack", "F1"), ("Piano Roll", "F2"), ("Mixer", "F3"), ("Pads", "F4"), ("MixEngine", "F5")];
+        let vistas: [(&str, &str); 8] = [("Playlist", ""), ("Channel Rack", "F1"), ("Piano Roll", "F2"), ("Mixer", "F3"), ("Pads", "F4"), ("MixEngine", "F5"), ("Laboratorio", "F6"), ("Video", "F7")];
         let ahora = ui.input(|i| i.time);
-        // botones del pulgar del mouse: adelante = vista siguiente, atrás = anterior (entre F1 y F5,
-        // MixEngine incluido, dando la vuelta)
+        // botones del pulgar del mouse: adelante = vista siguiente, atrás = anterior (entre F1 y F7,
+        // MixEngine, Laboratorio y Video incluidos, dando la vuelta)
         let (atras, adelante) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if atras || adelante {
             let actual = self.vista_activa();
             let sig = match (actual, adelante) {
-                // desde la Playlist sola: adelante abre Channel Rack (F1), atrás abre MixEngine (F5)
+                // desde la Playlist sola: adelante abre Channel Rack (F1), atrás abre Video (F7)
                 (0, true) => 1,
-                (0, false) => 5,
-                (a, true) => a % 5 + 1,
-                (a, false) => (a + 3) % 5 + 1,
+                (0, false) => 7,
+                (a, true) => a % 7 + 1,
+                (a, false) => (a + 5) % 7 + 1,
             };
             self.ir_a_vista(sig, ahora);
         }
@@ -143,6 +149,8 @@ impl StudioApp {
                 let ayuda = match i {
                     0 => "Solo la Playlist (cierra la zona de abajo)".to_string(),
                     5 => "MixEngine (F5): mezcla canciones en vivo con dos platos".to_string(),
+                    6 => "Laboratorio de sonido (F6): arma tu instrumento uniendo módulos con cables".to_string(),
+                    7 => "Video para redes (F7): tu canción con imagen, en MP4".to_string(),
                     _ => format!("{n} ({k})"),
                 };
                 if resp.on_hover_text(ayuda).clicked() && i != activa {
@@ -175,8 +183,26 @@ impl StudioApp {
             }
             return;
         }
+        if i == 6 {
+            if !self.lab.abierto {
+                self.alternar_lab();
+            }
+            return;
+        }
+        if i == 7 {
+            if !self.video.abierto {
+                self.alternar_video();
+            }
+            return;
+        }
         if self.mix.abierto {
             self.alternar_mix();
+        }
+        if self.lab.abierto {
+            self.alternar_lab();
+        }
+        if self.video.abierto {
+            self.alternar_video();
         }
         if i == 0 {
             self.ver_vista = false;

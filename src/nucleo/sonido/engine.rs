@@ -939,6 +939,11 @@ impl Engine {
                     *u = m;
                 }
             }
+            Inst::Lab => {
+                let m = t.m + c.tune;
+                let v = Voice::lab(t.ci, t.delay, t.v, m, t.len, &c.lab, t.seed, sr);
+                self.voices.push(v);
+            }
             Inst::Sampler => {
                 // capas del pad: el sample principal (None) y las extras, según el modo
                 let sp = &self.proj.channels[t.ci].smp;

@@ -10,90 +10,94 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-#[path = "plugins_ui.rs"]
+#[path = "mezcla/plugins_ui.rs"]
 mod plugins_ui;
 use plugins_ui::*;
-#[path = "studio_ui.rs"]
+#[path = "estudio/studio_ui.rs"]
 mod studio_ui;
 use studio_ui::*;
-#[path = "plugin_ui.rs"]
+#[path = "mezcla/plugin_ui.rs"]
 mod plugin_ui;
 #[path = "tutorial.rs"]
 mod tutorial;
-#[path = "rec_view.rs"]
+#[path = "estudio/rec_view.rs"]
 mod rec_view;
-#[path = "masterizado_view.rs"]
+#[path = "mezcla/masterizado_view.rs"]
 mod masterizado_view;
-#[path = "pads_view.rs"]
+#[path = "estudio/pads_view.rs"]
 mod pads_view;
-#[path = "efectos_view.rs"]
+#[path = "mezcla/efectos_view.rs"]
 mod efectos_view;
 #[path = "teclas.rs"]
 mod teclas;
-#[path = "clips_view.rs"]
+#[path = "estudio/clips_view.rs"]
 mod clips_view;
-#[path = "roll_extra.rs"]
+#[path = "piano_roll/roll_extra.rs"]
 mod roll_extra;
-#[path = "roll_cel.rs"]
+#[path = "piano_roll/roll_cel.rs"]
 mod roll_cel;
 use clips_view::{Barra, ClipCopia, Toque};
-#[path = "pistas.rs"]
+#[path = "estudio/pistas.rs"]
 mod pistas;
-#[path = "seleccion.rs"]
+#[path = "estudio/seleccion.rs"]
 mod seleccion;
 use pistas::PlSel;
-#[path = "retune_view.rs"]
+#[path = "mezcla/retune_view.rs"]
 mod retune_view;
-#[path = "herramientas_ui.rs"]
+#[path = "herramientas/herramientas_ui.rs"]
 mod herramientas_ui;
-#[path = "pistas_extra.rs"]
+#[path = "estudio/pistas_extra.rs"]
 mod pistas_extra;
-#[path = "utilidades_ui.rs"]
+#[path = "herramientas/utilidades_ui.rs"]
 mod utilidades_ui;
-#[path = "roll_pc.rs"]
+#[path = "piano_roll/roll_pc.rs"]
 mod roll_pc;
-#[path = "banco_ui.rs"]
+#[path = "estudio/banco_ui.rs"]
 mod banco_ui;
-#[path = "acerca_ui.rs"]
+#[path = "ventanas/acerca_ui.rs"]
 mod acerca_ui;
-#[path = "novedades_ui.rs"]
+#[path = "ventanas/novedades_ui.rs"]
 mod novedades_ui;
-#[path = "actualizar_ui.rs"]
+#[path = "ventanas/actualizar_ui.rs"]
 mod actualizar_ui;
-#[path = "carga_ui.rs"]
+#[path = "ventanas/carga_ui.rs"]
 mod carga_ui;
 use actualizar_ui::Actualiz;
-#[path = "instrumentos_ui.rs"]
+#[path = "estudio/instrumentos_ui.rs"]
 mod instrumentos_ui;
 use instrumentos_ui::{NavInst, ParaQue};
-#[path = "roll_lateral.rs"]
+#[path = "piano_roll/roll_lateral.rs"]
 mod roll_lateral;
-#[path = "vistas_ui.rs"]
+#[path = "estudio/vistas_ui.rs"]
 mod vistas_ui;
-#[path = "mixengine_ui.rs"]
+#[path = "mixengine/mixengine_ui.rs"]
 mod mixengine_ui;
+#[path = "laboratorio/laboratorio_ui.rs"]
+mod laboratorio_ui;
+#[path = "video/video_ui.rs"]
+mod video_ui;
 #[path = "movimiento.rs"]
 mod movimiento;
 use vistas_ui::AnimVistas;
-#[path = "separador_ui.rs"]
+#[path = "herramientas/separador_ui.rs"]
 mod separador_ui;
-#[path = "karaoke_ui.rs"]
+#[path = "estudio/karaoke_ui.rs"]
 mod karaoke_ui;
 use separador_ui::Separador;
-#[path = "rack_orden.rs"]
+#[path = "estudio/rack_orden.rs"]
 mod rack_orden;
 use rack_orden::ArrastreRack;
-#[path = "paleta_ui.rs"]
+#[path = "estudio/paleta_ui.rs"]
 mod paleta_ui;
 use paleta_ui::Paleta;
-#[path = "roll_partitura.rs"]
+#[path = "piano_roll/roll_partitura.rs"]
 mod roll_partitura;
-#[path = "teclas_inteligentes.rs"]
+#[path = "estudio/teclas_inteligentes.rs"]
 mod teclas_inteligentes;
-#[path = "progresiones.rs"]
+#[path = "estudio/progresiones.rs"]
 mod progresiones;
 use teclas_inteligentes::TeclasInt;
-#[path = "teclado_pc.rs"]
+#[path = "estudio/teclado_pc.rs"]
 mod teclado_pc;
 use teclado_pc::TecladoPc;
 use utilidades_ui::{Afinador, AutoVivo, Latencia};
@@ -446,6 +450,10 @@ pub struct StudioApp {
     anim_vistas: AnimVistas,
     /// MixEngine (F5): mezclar como DJ
     mix: mixengine_ui::MixEngine,
+    /// Laboratorio de sonido (F6)
+    lab: laboratorio_ui::Laboratorio,
+    /// Video para redes (F7)
+    video: video_ui::VideoMod,
     /// prueba (NN_MIX): poner a sonar el plato A apenas cargue
     mix_auto_tocar: bool,
     teclas_int: TeclasInt,
@@ -756,6 +764,8 @@ impl StudioApp {
             roll_borrando: false,
             anim_vistas: AnimVistas::default(),
             mix: Default::default(),
+            lab: Default::default(),
+            video: Default::default(),
             mix_auto_tocar: false,
             teclas_int: TeclasInt::default(),
             prog: progresiones::Progresion::default(),
@@ -1536,6 +1546,32 @@ impl StudioApp {
         // F5: entrar o salir de MixEngine; adentro, sus teclas reemplazan a las del estudio
         if self.tecla(ctx, "mixengine") {
             self.alternar_mix();
+        }
+        // F6 y F7: Laboratorio de sonido y Video para redes (pantalla entera, como MixEngine)
+        if self.tecla(ctx, "laboratorio") {
+            self.alternar_lab();
+        }
+        if self.tecla(ctx, "video") {
+            self.alternar_video();
+        }
+        if self.lab.abierto || self.video.abierto {
+            for (id, v) in [("rack", View::Rack), ("roll", View::Roll), ("mixer", View::Mixer), ("pads", View::Pads)] {
+                if self.tecla(ctx, id) {
+                    if self.lab.abierto {
+                        self.alternar_lab();
+                    }
+                    if self.video.abierto {
+                        self.alternar_video();
+                    }
+                    self.ver_vista = false;
+                    self.alternar_vista(v);
+                    return;
+                }
+            }
+            if self.lab.abierto {
+                self.lab_teclas(ctx);
+            }
+            return;
         }
         if self.mix.abierto {
             // F1…F4 salen de MixEngine y abren esa ventana del estudio
@@ -2707,6 +2743,9 @@ impl StudioApp {
             if c.inst == Inst::Synth && ui.button("NN Wave").on_hover_text("Editar el sintetizador").clicked() {
                 self.alternar_win(Win::Wave(id));
             }
+            if c.inst == Inst::Lab && ui.button("Laboratorio").on_hover_text("Editar sus módulos y cables (F6)").clicked() {
+                self.abrir_lab(id);
+            }
             if c.inst == Inst::Sampler && ui.button("NN Sampler").on_hover_text("Sample, cortes, tono y tempo").clicked() {
                 self.alternar_win(Win::Sampler(id));
             }
@@ -3875,6 +3914,12 @@ barras", FontId::proportional(9.0), Color32::from_gray(90));
             if compact && pestana_metal(ui, false, "MixEngine", 0.0).clicked() {
                 self.alternar_mix();
             }
+            if compact && pestana_metal(ui, false, "Laboratorio", 0.0).clicked() {
+                self.alternar_lab();
+            }
+            if compact && pestana_metal(ui, false, "Video", 0.0).clicked() {
+                self.alternar_video();
+            }
         });
     }
 
@@ -4195,7 +4240,17 @@ impl eframe::App for StudioApp {
             egui::Panel::top("vistas").frame(Frame::new().fill(Color32::from_gray(13)).inner_margin(Margin::symmetric(0, 5))).show(ui, |ui| self.barra_vistas(ui));
         }
         let opacidad = self.opacidad_vista(&ctx);
-        if self.mix.abierto {
+        if self.lab.abierto || self.video.abierto {
+            // Laboratorio y Video usan toda la ventana, como MixEngine
+            egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::same(if compact { 4 } else { 8 }))).show(ui, |ui| {
+                ui.multiply_opacity(opacidad);
+                if self.lab.abierto {
+                    self.laboratorio(ui)
+                } else {
+                    self.video_ui(ui)
+                }
+            });
+        } else if self.mix.abierto {
             // MixEngine usa toda la ventana (en la PC queda la franja de las vistas arriba)
             egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::same(if compact { 4 } else { 8 }))).show(ui, |ui| {
                 ui.multiply_opacity(opacidad);

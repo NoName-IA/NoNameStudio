@@ -4,31 +4,21 @@ pub const AUTOR: &str = "Brandon Alvis";
 /// Año del copyright.
 pub const ANIO: &str = "2026";
 
-pub mod actualizar;
-pub mod analisis;
-pub mod recrear;
-pub mod app;
+pub mod interfaz;
+pub mod nucleo;
+
+// Atajos: cada módulo se puede nombrar desde la raíz (`crate::engine`, `noname_studio::project`…)
+// sin escribir la carpeta donde vive.
+pub use interfaz::app;
+pub use nucleo::deteccion::{analisis, loudness, recrear};
 #[cfg(windows)]
-pub mod asociacion;
-pub mod audio;
-pub mod banco;
-pub mod compartir;
-pub mod dj;
-pub mod dsp;
-pub mod efectos;
-pub mod engine;
-pub mod export;
-pub mod fx;
-pub mod loudness;
-pub mod media;
-pub mod midi;
+pub use nucleo::plugins::{plugin_host, vst3_host};
+pub use nucleo::proyecto::{biblioteca, compartir, export, media, project, templates};
 #[cfg(windows)]
-pub mod plugin_host;
-#[cfg(windows)]
-pub mod vst3_host;
-pub mod templates;
-pub mod ruido;
-pub mod project;
+pub use nucleo::sistema::asociacion;
+pub use nucleo::sistema::actualizar;
+pub use nucleo::video;
+pub use nucleo::sonido::{audio, banco, dj, dsp, efectos, engine, fx, midi, modular, ruido};
 
 pub use app::{AutoTest, Platform, StudioApp};
 

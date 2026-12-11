@@ -323,6 +323,57 @@ fn arco(pa: &egui::Painter, c: Pos2, radio: f32, desde: f32, hasta: f32, trazo: 
     pa.add(egui::Shape::line(pts, trazo));
 }
 
+/// Minúsculas y sin tildes, para buscar («canción» = «cancion»).
+fn sin_tildes(t: &str) -> String {
+    t.to_lowercase().chars().map(|c| match c {
+        'á' | 'à' | 'ä' | 'â' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        c => c,
+    }).collect()
+}
+
+/// Todas las canciones de una carpeta y sus subcarpetas (hasta 4 niveles y 5000 canciones),
+/// ordenadas por nombre.
+fn canciones_dentro(d: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let mut v = Vec::new();
+    let mut pend = vec![(d.to_path_buf(), 0u8)];
+    while let Some((dir, nivel)) = pend.pop() {
+        let Ok(it) = std::fs::read_dir(&dir) else { continue };
+        for e in it.flatten() {
+            let p = e.path();
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                if nivel < 4 {
+                    pend.push((p, nivel + 1));
+                }
+            } else if media::is_audio(&p) {
+                v.push((n, p));
+                if v.len() >= 5000 {
+                    pend.clear();
+                    break;
+                }
+            }
+        }
+    }
+    v.sort_by_key(|x| x.0.to_lowercase());
+    v
+}
+
+/// Audífonos: la vincha y las dos almohadillas.
+fn icono_audifonos(pa: &egui::Painter, c: Pos2, r: f32, col: Color32) {
+    arco(pa, c + Vec2::new(0.0, r * 0.15), r, std::f32::consts::PI, std::f32::consts::TAU, Stroke::new(1.5, col));
+    for lado in [-1.0, 1.0] {
+        let m = Rect::from_center_size(c + Vec2::new(lado * (r - 0.6), r * 0.55), Vec2::new(r * 0.55, r * 0.95));
+        pa.rect_filled(m, 1.5, col);
+    }
+}
+
 /// Separa «Artista - Título» del nombre del archivo.
 fn artista_titulo(n: &str) -> (String, String) {
     let n = nombre_limpio(n);
@@ -368,7 +419,7 @@ impl StudioApp {
         // sin barras de desplazamiento: los platos y el mezclador se acomodan al alto que tienen;
         // si la ventana es muy baja, el navegador cede lo que falte
         let alto_nav = (ui.available_height() * 0.47).clamp(170.0, 620.0);
-        let minimo = if self.mix.mezcla.dividir { 346.0 } else { 300.0 };
+        let minimo = 330.0;
         let alto_zona = (ui.available_height() - alto_nav - 5.0).max(minimo).min(ui.available_height() - 120.0);
         let (zona, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), alto_zona), Sense::hover());
         let w_mez = 236.0f32.min(zona.width() * 0.2);
@@ -512,25 +563,16 @@ impl StudioApp {
                 ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(18.0)));
             }
             ui.label(RichText::new("MixEngine").size(14.5).strong().color(Color32::from_gray(232)))
-                .on_hover_text("Teclas: Espacio = play / pausa del plato que tiene el ratón encima · 1 a 8 = sus cues · Q W E = Play, Cue y Sync del plato A · I O P = los del B · T = transición · flechas izquierda y derecha = crossfader · F5 = volver al estudio · arrastra una canción de la lista a un plato para cargarla");
+                .on_hover_text("Teclas: Espacio = play / pausa del plato que tiene el ratón encima · 1 a 8 = sus cues · Q W E = Play, Cue y Sync del plato A · I O P = los del B · T = transición · Ctrl+F = buscar · flechas izquierda y derecha = crossfader · F5 = volver al estudio · arrastra una canción de la lista a un plato para cargarla");
             if movil {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if boton(ui, "Estudio", false, Vec2::new(70.0, 26.0)).clicked() {
                         self.alternar_mix();
                     }
                     self.mix_grabar(ui, Vec2::new(78.0, 26.0));
-                    let estado = self.mix_transicion_estado();
-                    let est = ESTILOS[self.mix.trans_estilo as usize % ESTILOS.len()];
-                    let r_est = boton(ui, est.0, false, Vec2::new(60.0, 26.0));
-                    egui::Popup::menu(&r_est).show(|ui| self.mix_menu_transicion(ui));
-                    if self.mix_boton_mezclar(ui, Vec2::new(96.0, 26.0), estado).clicked() {
-                        self.mix_transicion();
-                    }
                 });
                 return;
             }
-            ui.add_space(18.0);
-            self.mix_grupo_transicion(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // master
                 let mut mv = self.mix.mezcla.master;
@@ -560,90 +602,104 @@ impl StudioApp {
         });
     }
 
-    /// Transición (PC): una caja con el estilo, cuántos compases dura y el botón grande que la hace.
-    fn mix_grupo_transicion(&mut self, ui: &mut Ui) {
+    /// Transición, en el mezclador justo debajo del crossfader (es la que lo mueve sola): un botón
+    /// partido. La parte grande la hace (de qué plato a cuál, el tipo y cuánto dura, y se llena con
+    /// el avance); la flechita de la derecha elige el tipo y el largo.
+    fn mix_transicion_ui(&mut self, ui: &mut Ui, tam: Vec2) {
         let estado = self.mix_transicion_estado();
-        let (caja, _) = ui.allocate_exact_size(Vec2::new(0.0, 32.0), Sense::hover());
-        let x0 = caja.left();
-        ui.add_space(8.0);
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label(RichText::new("TRANSICIÓN").size(9.5).color(Color32::from_gray(130)));
-        ui.add_space(8.0);
-        // estilos pegados
-        let n = ESTILOS.len();
-        for (i, (nombre, ayuda)) in ESTILOS.iter().enumerate() {
-            let lado = if i == 0 { 0 } else if i == n - 1 { 2 } else { 1 };
-            if segmento(ui, Vec2::new(54.0, 24.0), nombre, self.mix.trans_estilo as usize == i, Color32::from_gray(225), lado).on_hover_text(*ayuda).clicked() {
-                self.mix.trans_estilo = i as u8;
-            }
-            if i + 1 < n {
-                ui.add_space(1.0);
-            }
-        }
-        ui.add_space(10.0);
-        // largo en compases (en «Corte» no cuenta: es al compás)
-        let corte = self.mix.trans_estilo >= 3;
-        ui.add_enabled_ui(!corte, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let largos = [4.0f32, 8.0, 16.0, 32.0];
-            for (i, l) in largos.iter().enumerate() {
-                let lado = if i == 0 { 0 } else if i == largos.len() - 1 { 2 } else { 1 };
-                let on = !corte && (self.mix.trans_largo - l).abs() < 0.1;
-                let mut resp = segmento(ui, Vec2::new(30.0, 24.0), &format!("{}", l / 4.0), on, Color32::from_gray(225), lado);
-                if self.mix.trans_estilo == 2 && *l > 16.0 {
-                    resp = resp.on_hover_text("Con eco dura como mucho 4 compases");
-                }
-                if resp.on_hover_text(format!("Dura {} compases ({} tiempos)", l / 4.0, l)).clicked() {
-                    self.mix.trans_largo = *l;
-                }
-                if i + 1 < largos.len() {
-                    ui.add_space(1.0);
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.label(RichText::new(if corte { "AL COMPÁS" } else { "COMP." }).size(9.5).color(Color32::from_gray(110)));
-        ui.add_space(10.0);
-        if self.mix_boton_mezclar(ui, Vec2::new(150.0, 26.0), estado)
-            .on_hover_text("Pasa de la canción que suena a la del otro plato como un DJ: la pone al mismo tempo, la hace entrar al empezar un compás y el cambio lo hacen solos el crossfader, los graves, el filtro y el eco. Al terminar, la velocidad vuelve despacio a la normal. Otra vez (o mover el crossfader): cancelar")
-            .clicked()
-        {
-            self.mix_transicion();
-        }
-        ui.add_space(4.0);
-        // marco de la caja
-        let x1 = ui.cursor().left();
-        let marco = Rect::from_x_y_ranges(x0..=x1, caja.y_range());
-        ui.painter().rect_stroke(marco, 7, Stroke::new(1.0, Color32::from_gray(44)), StrokeKind::Inside);
-        ui.add_space(8.0);
-    }
-
-    /// Botón «Mezclar»: se llena de blanco a medida que avanza la transición.
-    fn mix_boton_mezclar(&mut self, ui: &mut Ui, tam: Vec2, estado: Option<Option<f32>>) -> Response {
-        let (r, resp) = ui.allocate_exact_size(tam, Sense::click());
-        mano(ui, &resp);
+        let (r, _) = ui.allocate_exact_size(tam, Sense::hover());
+        let w_flecha = 30.0;
+        let r_main = Rect::from_min_max(r.min, Pos2::new(r.right() - w_flecha, r.bottom()));
+        let r_flecha = Rect::from_min_max(Pos2::new(r.right() - w_flecha, r.top()), r.max);
+        let main = ui.interact(r_main, ui.scope_id().with("mix_trans"), Sense::click());
+        let flecha = ui.interact(r_flecha, ui.scope_id().with("mix_trans_tipo"), Sense::click());
+        mano(ui, &main);
+        mano(ui, &flecha);
+        let abierto = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&flecha));
+        // de qué plato a cuál (como lo decide la transición)
+        let sonando = [self.mix_sonando(0), self.mix_sonando(1)];
+        let desde = match (sonando[0], sonando[1]) {
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            (true, true) => Some(if self.mix.mezcla.cruce <= 0.0 { 0 } else { 1 }),
+            _ => None,
+        };
+        let desde = self.mix.transicion.as_ref().map(|t| t.desde).or(desde);
+        let hacia = desde.map(|d| 1 - d);
+        let listo = hacia.is_some_and(|h| self.mix.platos[h].pista.is_some() && self.mix.platos[h].cargando.is_none());
         let pa = ui.painter();
-        let listo = (0..2).any(|p| self.mix_sonando(p)) && self.mix.platos.iter().all(|d| d.pista.is_some());
-        let base = Color32::from_gray(if resp.hovered() { 48 } else if listo { 38 } else { 27 });
-        pa.rect_filled(r, 6, base);
-        let txt = match estado {
+        let base = Color32::from_gray(if main.hovered() && listo { 46 } else if listo { 34 } else { 24 });
+        pa.rect_filled(r, 7, base);
+        pa.rect_filled(r_flecha, egui::CornerRadius { nw: 0, sw: 0, ne: 7, se: 7 }, Color32::from_gray(if flecha.hovered() || abierto { 52 } else { 30 }));
+        pa.vline(r_flecha.left(), r.y_range().shrink(6.0), Stroke::new(1.0, Color32::from_gray(14)));
+        // avance: se llena de blanco
+        let mut oscuro = false;
+        match estado {
             Some(None) => {
-                // esperando el compás: una rayita que late
                 let a = (ui.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
-                pa.rect_stroke(r, 6, Stroke::new(1.5, Color32::from_white_alpha((60.0 + 150.0 * a) as u8)), StrokeKind::Inside);
-                "Esperando compás…".to_string()
+                pa.rect_stroke(r_main, egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, Stroke::new(1.5, Color32::from_white_alpha((60.0 + 150.0 * a) as u8)), StrokeKind::Inside);
+                ui.ctx().request_repaint();
             }
             Some(Some(a)) => {
-                let lleno = Rect::from_min_size(r.min, Vec2::new(r.width() * a, r.height()));
-                pa.rect_filled(lleno, 6, Color32::from_gray(232));
-                if a >= 1.0 { "Lista".to_string() } else { format!("Mezclando {:.0} %", a * 100.0) }
+                let lleno = Rect::from_min_size(r_main.min, Vec2::new(r_main.width() * a, r_main.height()));
+                pa.rect_filled(lleno, egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, Color32::from_gray(232));
+                oscuro = a > 0.5;
+                ui.ctx().request_repaint();
             }
-            None => "Mezclar  ›   T".to_string(),
+            None => {}
+        }
+        // izquierda: A → B con los colores de los platos
+        let cy = r.center().y;
+        let x0 = r.left() + 12.0;
+        let tenue = !listo && estado.is_none();
+        let letra_plato = |p: usize| if tenue { Color32::from_gray(95) } else { color_plato(p) };
+        let (pd, ph) = (desde.unwrap_or(0), hacia.unwrap_or(1));
+        pa.text(Pos2::new(x0, cy), Align2::LEFT_CENTER, if pd == 0 { "A" } else { "B" }, FontId::proportional(13.0), letra_plato(pd));
+        let fl = if oscuro { Color32::from_gray(40) } else { Color32::from_gray(if tenue { 90 } else { 200 }) };
+        let (ax, bx) = (x0 + 12.0, x0 + 26.0);
+        pa.line_segment([Pos2::new(ax, cy), Pos2::new(bx, cy)], Stroke::new(1.5, fl));
+        pa.line_segment([Pos2::new(bx - 4.0, cy - 3.5), Pos2::new(bx, cy)], Stroke::new(1.5, fl));
+        pa.line_segment([Pos2::new(bx - 4.0, cy + 3.5), Pos2::new(bx, cy)], Stroke::new(1.5, fl));
+        pa.text(Pos2::new(bx + 4.0, cy), Align2::LEFT_CENTER, if ph == 0 { "A" } else { "B" }, FontId::proportional(13.0), letra_plato(ph));
+        // texto: qué hace y, abajo, el tipo y cuánto dura
+        let est = self.mix.trans_estilo as usize % ESTILOS.len();
+        let largo = if est == 10 { "al compás".to_string() } else if self.mix.trans_largo <= 4.0 { "1 compás".into() } else { format!("{:.0} compases", self.mix.trans_largo / 4.0) };
+        let titulo = match estado {
+            Some(None) => "Esperando compás…".to_string(),
+            Some(Some(a)) if a >= 1.0 => "Lista".to_string(),
+            Some(Some(a)) => format!("Mezclando {:.0} %", a * 100.0),
+            None => "TRANSICIÓN".to_string(),
         };
-        let lleno = matches!(estado, Some(Some(a)) if a > 0.5);
-        let col = if lleno { Color32::from_gray(20) } else if listo || estado.is_some() { Color32::WHITE } else { Color32::from_gray(150) };
-        pa.text(r.center(), Align2::CENTER_CENTER, txt, FontId::proportional(12.5), col);
-        resp
+        let tx = bx + 22.0;
+        let c1 = if oscuro { Color32::from_gray(15) } else if tenue { Color32::from_gray(120) } else { Color32::WHITE };
+        let c2 = if oscuro { Color32::from_gray(60) } else { Color32::from_gray(if tenue { 90 } else { 150 }) };
+        pa.text(Pos2::new(tx, cy - 6.5), Align2::LEFT_CENTER, titulo, FontId::proportional(12.0), c1);
+        pa.text(Pos2::new(tx, cy + 7.5), Align2::LEFT_CENTER, format!("{} · {largo}", ESTILOS[est].0), FontId::proportional(10.0), c2);
+        // tecla
+        if estado.is_none() && !self.plat.mobile && r_main.width() > 150.0 {
+            let rt = Rect::from_center_size(Pos2::new(r_main.right() - 13.0, cy), Vec2::new(15.0, 15.0));
+            pa.rect_stroke(rt, 3, Stroke::new(1.0, Color32::from_gray(70)), StrokeKind::Inside);
+            pa.text(rt.center(), Align2::CENTER_CENTER, "T", FontId::proportional(9.5), Color32::from_gray(140));
+        }
+        // flechita
+        let c = r_flecha.center();
+        let s = 4.0;
+        pa.line_segment([c + Vec2::new(-s, -s * 0.5), c + Vec2::new(0.0, s * 0.5)], Stroke::new(1.6, Color32::from_gray(220)));
+        pa.line_segment([c + Vec2::new(0.0, s * 0.5), c + Vec2::new(s, -s * 0.5)], Stroke::new(1.6, Color32::from_gray(220)));
+        let ayuda = if estado.is_some() {
+            "Otra vez (o mover el crossfader): cancelar · tecla T".to_string()
+        } else if desde.is_none() {
+            "Pon a sonar una canción y carga otra en el otro plato".to_string()
+        } else if !listo {
+            format!("Carga una canción en el plato {}", if ph == 0 { "A" } else { "B" })
+        } else {
+            format!("Pasa del plato {} al {} como un DJ: la nueva se pone al mismo tempo y en el mismo lugar del compás, entra al empezar un compás y el crossfader, los graves, el filtro y los efectos hacen el cambio solos. Al terminar, la velocidad vuelve despacio a la normal · tecla T", if pd == 0 { "A" } else { "B" }, if ph == 0 { "A" } else { "B" })
+        };
+        if main.on_hover_text(ayuda).clicked() {
+            self.mix_transicion();
+        }
+        let flecha = flecha.on_hover_text(format!("Tipo de transición: {} · {largo}", ESTILOS[est].0));
+        egui::Popup::menu(&flecha).show(|ui| self.mix_menu_transicion(ui));
     }
 
     /// Grabar el master: una cápsula con el punto rojo; grabando, el punto late y corre el tiempo.
@@ -674,7 +730,7 @@ impl StudioApp {
             pa.text(Pos2::new(x, r.center().y), Align2::LEFT_CENTER, "REC", FontId::proportional(11.5), rojo);
             pa.text(Pos2::new(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, mmss(dj::estado().segundos_grabados() as f64).split('.').next().unwrap_or("").to_string(), FontId::monospace(12.5), Color32::WHITE);
         } else {
-            pa.text(Pos2::new(x, r.center().y), Align2::LEFT_CENTER, "Grabar mezcla", FontId::proportional(12.0), Color32::from_gray(215));
+            pa.text(Pos2::new(x, r.center().y), Align2::LEFT_CENTER, if r.width() < 110.0 { "Grabar" } else { "Grabar mezcla" }, FontId::proportional(12.0), Color32::from_gray(215));
         }
         if resp.on_hover_text(if g { "Parar: se guarda un WAV en tu carpeta de exportar y cae en una pista nueva de la Playlist (Ctrl+Z la quita)" } else { "Graba todo lo que sale por el master" }).clicked() {
             self.mix.grabando = !g;
@@ -919,6 +975,7 @@ impl StudioApp {
             return;
         };
         let (artista, titulo) = artista_titulo(&t.nombre);
+        let cambio = self.mix.mi_cancion_cambio[p] && t.ruta.as_os_str() == RUTA_MI_CANCION;
         // derecha: BPM grande
         let bpm_txt = format!("{:.1}", t.an.bpm * tempo);
         let g_bpm = pa.layout_no_wrap(bpm_txt.clone(), FontId::monospace(if movil { 17.0 } else { 23.0 }), col);
@@ -953,7 +1010,21 @@ impl StudioApp {
             s
         };
         pa.text(r.left_top() + Vec2::new(2.0, 1.0), Align2::LEFT_TOP, corta(&titulo, 15.0), FontId::proportional(if movil { 12.5 } else { 15.0 }), Color32::from_gray(240));
-        if !artista.is_empty() {
+        if cambio {
+            // tu canción cambió en el estudio: aviso que se puede tocar para prepararla otra vez
+            let txt = corta("Cambió en el estudio · actualizar", 11.5);
+            let g = pa.layout_no_wrap(txt.clone(), FontId::proportional(11.5), Color32::WHITE);
+            let ra = Rect::from_min_size(Pos2::new(r.left() + 2.0, r.bottom() - g.size().y - 1.0), g.size() + Vec2::new(2.0, 1.0));
+            let resp = ui.interact(ra, ui.scope_id().with(("mix_actualizar", p)), Sense::click());
+            mano(ui, &resp);
+            let parpadeo = ui.input(|i| i.time).fract() < 0.6;
+            let c = if resp.hovered() { Color32::WHITE } else if parpadeo { color_plato(p) } else { Color32::from_gray(170) };
+            pa.text(ra.left_top(), Align2::LEFT_TOP, &txt, FontId::proportional(11.5), c);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            if resp.on_hover_text("Tu canción cambió desde que la pusiste en este plato: se prepara otra vez y sigue desde donde iba").clicked() {
+                self.mix_actualizar_mi_cancion(p);
+            }
+        } else if !artista.is_empty() {
             pa.text(r.left_bottom() + Vec2::new(2.0, 0.0), Align2::LEFT_BOTTOM, corta(&artista, 11.5), FontId::proportional(11.5), Color32::from_gray(140));
         }
     }
@@ -1125,7 +1196,11 @@ impl StudioApp {
             for dx in [4.0, 9.0] {
                 ui.painter().rect_filled(Rect::from_center_size(c + Vec2::new(dx, 0.0), Vec2::new(3.0, 13.0)), 1, ic);
             }
-            if resp.on_hover_text("Reproducir / pausar").clicked() {
+            mano(ui, &resp);
+            // al apretar (no al soltar), para que entre justo en el golpe
+            let apretado = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+            resp.on_hover_text("Reproducir / pausar");
+            if apretado {
                 self.mix_tocar(p);
             }
             if boton(ui, "SYNC", false, tam).on_hover_text("Toma el tempo del otro plato y cae en el mismo lugar del compás").clicked() {
@@ -1233,8 +1308,9 @@ impl StudioApp {
         if !hay {
             return;
         }
-        if resp.dragged() {
-            if let Some(m) = resp.interact_pointer_pos() {
+        let agarrado = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        if agarrado {
+            if let Some(m) = ui.input(|i| i.pointer.interact_pos()) {
                 let a = (m - c).angle();
                 let dt = ui.input(|i| i.stable_dt).max(0.004);
                 if let Some(a_prev) = self.mix.platos[p].jog_ang {
@@ -1583,7 +1659,9 @@ impl StudioApp {
                 if resp.secondary_clicked() && modo == 0 {
                     self.mix.platos[p].cues[i] = None;
                 }
-                if resp.clicked() {
+                // cues, bucles y partes también al apretar: al soltar se atrasaban y, si el dedo
+                // quedaba un rato apretado o se corría un poco, el toque no contaba
+                if abajo && ui.input(|inp| inp.pointer.primary_pressed()) {
                     match modo {
                         0 => self.mix_cue_pad(p, i),
                         1 => self.mix_bucle(p, BEATS_BUCLE[i]),
@@ -1698,84 +1776,215 @@ impl StudioApp {
                 pa.vline(x, (tapa.top() + 4.0)..=(tapa.bottom() - 4.0), Stroke::new(1.5, Color32::from_gray(25)));
                 resp.on_hover_text("Crossfader · doble clic: al medio");
             }
-            // debajo del crossfader: la curva (un botón que cambia entre las dos) y los audífonos
+            // debajo del crossfader, la transición (es la que lo mueve sola); después la curva y los audífonos
+            ui.add_space(3.0);
+            self.mix_transicion_ui(ui, Vec2::new(ui.available_width(), 34.0));
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 4.0) / 2.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = ui.available_width();
                 let corte = self.mix.mezcla.curva == 1;
-                if boton(ui, if corte { "CURVA: CORTE" } else { "CURVA: SUAVE" }, false, Vec2::new(w, 20.0))
+                if boton(ui, if corte { "CURVA: CORTE" } else { "CURVA: SUAVE" }, false, Vec2::new((w - 4.0) * 0.4, 24.0))
                     .on_hover_text("Cómo pasa el crossfader de un plato al otro (clic para cambiar):\n· Suave: para mezclar; en el medio suenan las dos canciones enteras.\n· Corte: para scratch; la canción entra entera apenas mueves el crossfader.")
                     .clicked()
                 {
                     self.mix.mezcla.curva = if corte { 0 } else { 1 };
                 }
-                let hay = self.mix.mezcla.dividir;
-                let r = boton(ui, if hay { "AUDÍFONOS: SÍ" } else { "AUDÍFONOS" }, hay, Vec2::new(w, 20.0));
-                egui::Popup::menu(&r).show(|ui| self.mix_menu_audifonos(ui));
-                r.on_hover_text("Para escuchar un plato por audífonos antes de que suene en los parlantes");
+                self.mix_audifonos(ui, Vec2::new(ui.available_width(), 24.0));
             });
         });
     }
 
-    /// Menú de la transición: estilo y cuántos tiempos dura.
+    /// Menú de la transición (la flechita del botón): todos los tipos a la vista y cuánto dura.
     fn mix_menu_transicion(&mut self, ui: &mut Ui) {
-        ui.set_max_width(320.0);
+        ui.set_width(340.0);
+        ui.label(RichText::new("TIPO DE TRANSICIÓN").size(9.5).color(Color32::from_gray(130)));
+        ui.add_space(2.0);
         for (i, (n, ayuda)) in ESTILOS.iter().enumerate() {
             let on = self.mix.trans_estilo as usize == i;
-            if ui.selectable_label(on, RichText::new(*n).strong()).clicked() {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+            mano(ui, &resp);
+            let pa = ui.painter();
+            if on || resp.hovered() {
+                pa.rect_filled(r, 5, Color32::from_gray(if on { 48 } else { 34 }));
+            }
+            // bolita de elegido
+            let c = Pos2::new(r.left() + 11.0, r.center().y);
+            pa.circle_stroke(c, 5.0, Stroke::new(1.2, Color32::from_gray(if on { 230 } else { 90 })));
+            if on {
+                pa.circle_filled(c, 2.6, Color32::from_gray(235));
+            }
+            pa.text(Pos2::new(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, *n, FontId::proportional(12.5), if on { Color32::WHITE } else { Color32::from_gray(200) });
+            if resp.on_hover_text(*ayuda).clicked() {
                 self.mix.trans_estilo = i as u8;
             }
-            ui.label(RichText::new(*ayuda).size(10.5).color(Color32::from_gray(140)));
-            ui.add_space(3.0);
         }
-        if self.mix.trans_estilo < 3 {
-            ui.separator();
-            ui.label(RichText::new("Cuánto dura (en tiempos de la canción)").size(11.0).color(Color32::from_gray(170)));
-            ui.horizontal(|ui| {
-                for l in [4.0f32, 8.0, 16.0, 32.0] {
-                    if ui.selectable_label(self.mix.trans_largo == l, format!("{l} ({} compases)", l / 4.0)).clicked() {
-                        self.mix.trans_largo = l;
-                    }
+        ui.add_space(4.0);
+        let est = self.mix.trans_estilo as usize % ESTILOS.len();
+        ui.label(RichText::new(ESTILOS[est].1).size(10.5).color(Color32::from_gray(150)));
+        ui.separator();
+        if est == 10 {
+            ui.label(RichText::new("«Corte» entra justo al empezar el compás: no tiene largo.").size(10.5).color(Color32::from_gray(130)));
+            return;
+        }
+        ui.label(RichText::new("CUÁNTO DURA").size(9.5).color(Color32::from_gray(130)));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            let largos = [4.0f32, 8.0, 16.0, 32.0];
+            for (i, l) in largos.iter().enumerate() {
+                let lado = if i == 0 { 0 } else if i == largos.len() - 1 { 2 } else { 1 };
+                let on = (self.mix.trans_largo - l).abs() < 0.1;
+                let txt = if *l == 4.0 { "1 compás".to_string() } else { format!("{} compases", l / 4.0) };
+                if segmento(ui, Vec2::new(78.0, 24.0), &txt, on, Color32::from_gray(225), lado).on_hover_text(format!("{l} tiempos")).clicked() {
+                    self.mix.trans_largo = *l;
                 }
-            });
-            if self.mix.trans_estilo == 2 && self.mix.trans_largo > 16.0 {
-                ui.label(RichText::new("Con eco dura como mucho 16 tiempos.").size(10.5).color(Color32::from_gray(120)));
             }
+        });
+        if matches!(est, 2 | 3) && self.mix.trans_largo > 16.0 {
+            ui.label(RichText::new("Con eco dura como mucho 4 compases.").size(10.5).color(Color32::from_gray(120)));
         }
     }
 
-    /// Menú de los audífonos: dividir la salida y qué plato va a los audífonos.
-    fn mix_menu_audifonos(&mut self, ui: &mut Ui) {
-        ui.set_max_width(300.0);
-        ui.label(RichText::new("Sirve para escuchar la próxima canción antes de que el público la oiga. Necesitas un cable en Y (o divisor): los parlantes van por el lado izquierdo y los audífonos por el derecho.").size(11.0).color(Color32::from_gray(170)));
-        ui.add_space(4.0);
-        let mut dv = self.mix.mezcla.dividir;
-        if ui.checkbox(&mut dv, "Dividir salida (parlantes izq. · audífonos der.)").changed() {
-            self.mix.mezcla.dividir = dv;
-        }
-        ui.add_enabled_ui(dv, |ui| {
-            ui.horizontal(|ui| {
-                for p in 0..2 {
-                    let mut pfl = self.mix.platos[p].k.pfl;
-                    if ui.checkbox(&mut pfl, format!("Plato {} a los audífonos", if p == 0 { "A" } else { "B" })).changed() {
-                        self.mix.platos[p].k.pfl = pfl;
-                    }
+    /// Audífonos, al lado de la curva. Apagados: un botón que, al tocarlo, divide la salida
+    /// (parlantes por la izquierda, audífonos por la derecha), manda a los audífonos el plato que
+    /// no suena y abre su panel. Encendidos: un botón por plato para elegir qué escuchas y «···»
+    /// con el resto.
+    fn mix_audifonos(&mut self, ui: &mut Ui, tam: Vec2) {
+        if !self.mix.mezcla.dividir {
+            let (r, resp) = ui.allocate_exact_size(tam, Sense::click());
+            mano(ui, &resp);
+            let pa = ui.painter();
+            pa.rect_filled(r, 5, Color32::from_gray(if resp.hovered() { 40 } else { 27 }));
+            let ancho_txt = pa.layout_no_wrap("AUDÍFONOS".into(), FontId::proportional(10.5), Color32::WHITE).size().x;
+            let x = r.center().x - (ancho_txt + 18.0) * 0.5;
+            icono_audifonos(pa, Pos2::new(x + 6.0, r.center().y), 6.0, Color32::from_gray(200));
+            pa.text(Pos2::new(x + 18.0, r.center().y), Align2::LEFT_CENTER, "AUDÍFONOS", FontId::proportional(10.5), Color32::from_gray(200));
+            if resp.on_hover_text("Escucha la próxima canción por audífonos antes de que suene en los parlantes: divide la salida en dos (necesitas un cable en Y)").clicked() {
+                self.mix.mezcla.dividir = true;
+                if !self.mix.platos.iter().any(|d| d.k.pfl) {
+                    // a los audífonos, el plato que no está sonando (la próxima canción)
+                    let p = match (self.mix_sonando(0), self.mix_sonando(1)) {
+                        (true, false) => 1,
+                        (false, true) => 0,
+                        // ninguno o los dos: el que está del otro lado del crossfader
+                        _ => if self.mix.mezcla.cruce <= 0.0 { 1 } else { 0 },
+                    };
+                    self.mix.platos[p].k.pfl = true;
                 }
-            });
-            ui.horizontal(|ui| {
-                let mut cm = self.mix.mezcla.cue_mix;
-                perilla(ui, &mut cm, 0.0, 1.0, 0.3, Color32::from_gray(220), false, |v| format!("Cue/Mst {:.0}", v * 100.0)).on_hover_text("Cuánto de lo que suena en los parlantes se mezcla en los audífonos");
-                self.mix.mezcla.cue_mix = cm;
-                let mut au = self.mix.mezcla.audifonos;
-                perilla(ui, &mut au, 0.0, 1.5, 0.8, Color32::from_gray(220), false, |v| format!("Vol {:.0}", v / 0.8 * 100.0)).on_hover_text("Volumen de los audífonos");
-                self.mix.mezcla.audifonos = au;
-            });
+                self.mix.abrir_audifonos = true;
+            }
+            return;
+        }
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let w_mas = 24.0;
+        let w_p = ((tam.x - w_mas - 6.0) / 2.0).max(20.0);
+        for p in 0..2 {
+            let on = self.mix.platos[p].k.pfl;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w_p, tam.y), Sense::click());
+            mano(ui, &resp);
+            let col = color_plato(p);
+            let pa = ui.painter();
+            let fondo = if on { col } else if resp.hovered() { Color32::from_gray(40) } else { Color32::from_gray(27) };
+            pa.rect_filled(r, 5, fondo);
+            if !on {
+                pa.rect_stroke(r, 5, Stroke::new(1.0, col.gamma_multiply(0.55)), StrokeKind::Inside);
+            }
+            let letra = if on { letra_sobre(col) } else { Color32::from_gray(200) };
+            icono_audifonos(pa, Pos2::new(r.center().x - 6.0, r.center().y), 5.5, letra);
+            pa.text(Pos2::new(r.center().x + 6.0, r.center().y), Align2::LEFT_CENTER, if p == 0 { "A" } else { "B" }, FontId::proportional(11.5), letra);
+            let ayuda = if on { format!("Estás escuchando el plato {} por los audífonos · clic: dejar de escucharlo", if p == 0 { "A" } else { "B" }) } else { format!("Escuchar el plato {} por los audífonos", if p == 0 { "A" } else { "B" }) };
+            if resp.on_hover_text(ayuda).clicked() {
+                self.mix.platos[p].k.pfl = !on;
+            }
+        }
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w_mas, tam.y), Sense::click());
+        mano(ui, &resp);
+        let abierto = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        let pa = ui.painter();
+        pa.rect_filled(r, 5, Color32::from_gray(if resp.hovered() || abierto { 52 } else { 32 }));
+        for dx in [-5.0, 0.0, 5.0] {
+            pa.circle_filled(r.center() + Vec2::new(dx, 0.0), 1.6, Color32::from_gray(220));
+        }
+        if self.mix.abrir_audifonos {
+            self.mix.abrir_audifonos = false;
+            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+        }
+        let resp = resp.on_hover_text("Audífonos: cuánto del master escuchas, el volumen, o apagarlos");
+        egui::Popup::menu(&resp).show(|ui| self.mix_menu_audifonos(ui));
+    }
+
+    /// Panel de los audífonos: cómo va el cable, qué plato escuchas, la mezcla y el volumen.
+    fn mix_menu_audifonos(&mut self, ui: &mut Ui) {
+        ui.set_width(290.0);
+        ui.label(RichText::new("AUDÍFONOS").size(9.5).color(Color32::from_gray(130)));
+        ui.add_space(2.0);
+        // dibujo: la salida se divide en dos con un cable en Y
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), Sense::hover());
+        let pa = ui.painter();
+        pa.rect_filled(r, 6, Color32::from_gray(20));
+        let jack = Pos2::new(r.left() + 40.0, r.center().y);
+        pa.rect_filled(Rect::from_center_size(jack - Vec2::new(14.0, 0.0), Vec2::new(26.0, 18.0)), 3, Color32::from_gray(60));
+        pa.text(jack - Vec2::new(14.0, 0.0), Align2::CENTER_CENTER, "PC", FontId::proportional(9.5), Color32::from_gray(220));
+        let partir = jack + Vec2::new(22.0, 0.0);
+        pa.line_segment([jack, partir], Stroke::new(2.0, Color32::from_gray(150)));
+        let arriba = Pos2::new(r.left() + 118.0, r.top() + 18.0);
+        let abajo = Pos2::new(r.left() + 118.0, r.bottom() - 18.0);
+        for (dest, col) in [(arriba, Color32::from_gray(200)), (abajo, Color32::from_gray(200))] {
+            let pts: Vec<Pos2> = (0..=12).map(|i| {
+                let t = i as f32 / 12.0;
+                let e = t * t * (3.0 - 2.0 * t);
+                Pos2::new(partir.x + (dest.x - partir.x) * t, partir.y + (dest.y - partir.y) * e)
+            }).collect();
+            pa.add(egui::Shape::line(pts, Stroke::new(2.0, col.gamma_multiply(0.7))));
+        }
+        // parlante arriba, audífonos abajo
+        let pc = arriba + Vec2::new(12.0, 0.0);
+        pa.rect_filled(Rect::from_center_size(pc + Vec2::new(-3.0, 0.0), Vec2::new(5.0, 7.0)), 1, Color32::from_gray(220));
+        pa.add(egui::Shape::convex_polygon(vec![pc + Vec2::new(-1.0, -3.5), pc + Vec2::new(5.0, -7.0), pc + Vec2::new(5.0, 7.0), pc + Vec2::new(-1.0, 3.5)], Color32::from_gray(220), Stroke::NONE));
+        pa.text(arriba + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, "Parlantes · lado izquierdo (L)", FontId::proportional(11.0), Color32::from_gray(210));
+        icono_audifonos(pa, abajo + Vec2::new(12.0, 0.0), 6.5, Color32::from_gray(220));
+        pa.text(abajo + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, "Audífonos · lado derecho (R)", FontId::proportional(11.0), Color32::from_gray(210));
+        ui.label(RichText::new("Conecta un cable en Y (divisor) a la salida de audio. El público oye la mezcla y tú, la próxima canción.").size(10.5).color(Color32::from_gray(150)));
+        ui.add_space(4.0);
+        ui.label(RichText::new("QUÉ ESCUCHAS").size(9.5).color(Color32::from_gray(130)));
+        ui.horizontal(|ui| {
+            for p in 0..2 {
+                let on = self.mix.platos[p].k.pfl;
+                if boton_c(ui, &format!("Plato {}", if p == 0 { "A" } else { "B" }), on, Vec2::new(90.0, 24.0), Some(color_plato(p))).clicked() {
+                    self.mix.platos[p].k.pfl = !on;
+                }
+            }
         });
+        ui.add_space(4.0);
+        egui::Grid::new("mix_aud_grid").num_columns(2).spacing(Vec2::new(8.0, 4.0)).show(ui, |ui| {
+            ui.label(RichText::new("Mezcla").size(11.0).color(Color32::from_gray(170)));
+            let mut cm = self.mix.mezcla.cue_mix;
+            ui.add(egui::Slider::new(&mut cm, 0.0..=1.0).show_value(false)).on_hover_text("Izquierda: solo el plato elegido · derecha: lo mismo que suena en los parlantes");
+            self.mix.mezcla.cue_mix = cm;
+            ui.end_row();
+            ui.label("");
+            ui.label(RichText::new(format!("Plato {:.0} %  ·  master {:.0} %", (1.0 - cm) * 100.0, cm * 100.0)).size(10.0).color(Color32::from_gray(130)));
+            ui.end_row();
+            ui.label(RichText::new("Volumen").size(11.0).color(Color32::from_gray(170)));
+            let mut au = self.mix.mezcla.audifonos;
+            ui.add(egui::Slider::new(&mut au, 0.0..=1.5).custom_formatter(|v, _| format!("{:.0} %", v / 0.8 * 100.0))).on_hover_text("Volumen de los audífonos");
+            self.mix.mezcla.audifonos = au;
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        if ui.button("Apagar audífonos").on_hover_text("La mezcla vuelve a sonar por los dos lados").clicked() {
+            self.mix.mezcla.dividir = false;
+            for p in 0..2 {
+                self.mix.platos[p].k.pfl = false;
+            }
+            ui.close();
+        }
     }
 
     /// PC: perillas de A en columna, volúmenes con vúmetros al medio y perillas de B en columna,
     /// todo del alto que quede libre para que el mezclador entre entero sin desplazarse.
     fn mix_perillas_pc(&mut self, ui: &mut Ui, filas: &[(&str, usize); 5], alto: f32) {
-        let fijo = 14.0 + 4.0 + 5.0 + 30.0 + 2.0 + 20.0 + 4.0;
+        let fijo = 14.0 + 4.0 + 5.0 + 30.0 + 3.0 + 34.0 + 3.0 + 24.0 + 8.0;
         let k = ((alto - fijo) / 5.0 - 1.0).clamp(28.0, 42.0);
         let alto_col = 5.0 * (k + 1.0) - 1.0;
         ui.horizontal_top(|ui| {
@@ -1890,6 +2099,7 @@ impl StudioApp {
                 if resp.clicked() {
                     self.mix.carpeta = Some(ruta.clone());
                     self.mix.lista = None;
+                    self.mix.buscar.clear();
                 }
                 // las carpetas que agregaste se pueden quitar de la lista (no se borra nada del disco)
                 let s = ruta.to_string_lossy().to_string();
@@ -1919,58 +2129,117 @@ impl StudioApp {
     }
 
     /// Canciones de la carpeta en columnas: Título · Artista · BPM · Tono · Duración.
+    /// Sin carpeta elegida queda vacía (en el teléfono, que no tiene la columna de carpetas,
+    /// muestra los lugares). Arriba, el buscador busca también en las subcarpetas.
     fn mix_lista(&mut self, ui: &mut Ui, movil: bool) {
-        // arriba: dónde estás y el buscador
-        ui.horizontal(|ui| {
-            if let Some(d) = self.mix.carpeta.clone() {
-                if boton(ui, "‹", false, Vec2::new(24.0, 22.0)).on_hover_text("Subir una carpeta").clicked() {
-                    let raiz = self.browser_roots().iter().any(|(_, p)| *p == d);
-                    self.mix.carpeta = if raiz && movil { None } else if raiz { Some(d.clone()) } else { d.parent().map(|p| p.to_path_buf()) };
-                    self.mix.lista = None;
-                }
-                ui.add(egui::Label::new(RichText::new(d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| d.display().to_string())).size(12.0).strong().color(Color32::from_gray(220))).truncate());
+        let Some(d) = self.mix.carpeta.clone() else {
+            self.mix.visibles.clear();
+            if movil {
+                ui.label(RichText::new("Elige una carpeta").size(12.0).color(DIM));
+                let raices = self.browser_roots();
+                egui::ScrollArea::vertical().id_salt("mix_lugares").auto_shrink([false, false]).show(ui, |ui| {
+                    for (n, ruta) in raices {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(r, 3, Color32::from_gray(30));
+                        }
+                        icono_carpeta(ui.painter(), r.left_center() + Vec2::new(16.0, 0.0));
+                        ui.painter().text(r.left_center() + Vec2::new(32.0, 0.0), Align2::LEFT_CENTER, format!("{}  ›", nombre_limpio(&n)), FontId::proportional(12.5), Color32::from_gray(205));
+                        if resp.clicked() {
+                            self.mix.carpeta = Some(ruta);
+                            self.mix.lista = None;
+                        }
+                    }
+                });
             } else {
-                ui.label(RichText::new(if movil { "Elige una carpeta" } else { "Elige una carpeta a la izquierda" }).size(12.0).color(DIM));
+                let r = ui.available_rect_before_wrap();
+                let c = r.center();
+                icono_carpeta(ui.painter(), c - Vec2::new(0.0, 18.0));
+                ui.painter().text(c + Vec2::new(0.0, 6.0), Align2::CENTER_TOP, "Elige una carpeta a la izquierda", FontId::proportional(13.0), Color32::from_gray(150));
+                ui.painter().text(c + Vec2::new(0.0, 26.0), Align2::CENTER_TOP, "y aquí aparecen sus canciones", FontId::proportional(11.0), Color32::from_gray(95));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.mix.buscar).hint_text("Buscar…").desired_width(if movil { 120.0 } else { 220.0 }));
-            });
-        });
-        let filas: Vec<(String, PathBuf, bool)> = match self.mix.carpeta.clone() {
-            None => self.browser_roots().into_iter().map(|(n, p)| (n, p, true)).collect(),
-            Some(d) => {
-                if self.mix.lista.as_ref().is_none_or(|(p, _)| *p != d) {
-                    let mut v: Vec<(String, PathBuf, bool)> = std::fs::read_dir(&d)
-                        .map(|it| {
-                            it.flatten()
-                                .filter_map(|e| {
-                                    let p = e.path();
-                                    let n = e.file_name().to_string_lossy().to_string();
-                                    if n.starts_with('.') {
-                                        None
-                                    } else if p.is_dir() {
-                                        Some((n, p, true))
-                                    } else if media::is_audio(&p) {
-                                        Some((n, p, false))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                    self.mix.lista = Some((d.clone(), v));
-                }
-                self.mix.lista.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
-            }
+            return;
         };
+        // las canciones de esta carpeta (se leen una vez)
+        if self.mix.lista.as_ref().is_none_or(|(p, _)| *p != d) {
+            let mut v: Vec<(String, PathBuf, bool)> = std::fs::read_dir(&d)
+                .map(|it| {
+                    it.flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            let n = e.file_name().to_string_lossy().to_string();
+                            if n.starts_with('.') {
+                                None
+                            } else if p.is_dir() {
+                                Some((n, p, true))
+                            } else if media::is_audio(&p) {
+                                Some((n, p, false))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+            // las canciones que todavía no se conocen se analizan en segundo plano
+            let canciones: Vec<PathBuf> = v.iter().filter(|x| !x.2).map(|x| x.1.clone()).collect();
+            self.mix_analizar_carpeta(&d, canciones);
+            self.mix.lista = Some((d.clone(), v));
+            self.mix.todas_sub = None;
+        }
+        let todas = self.mix.lista.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        let n_canciones = todas.iter().filter(|x| !x.2).count();
+        // arriba: volver, dónde estás y el buscador
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if boton(ui, "‹", false, Vec2::new(26.0, 28.0)).on_hover_text("Subir una carpeta").clicked() {
+                let raiz = self.browser_roots().iter().any(|(_, p)| *p == d);
+                self.mix.carpeta = if raiz { None } else { d.parent().map(|p| p.to_path_buf()) };
+                self.mix.lista = None;
+                self.mix.buscar.clear();
+            }
+            let nombre = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| d.display().to_string());
+            let w_buscar = if movil { (ui.available_width() * 0.5).max(130.0) } else { (ui.available_width() * 0.42).clamp(220.0, 380.0) };
+            ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - w_buscar - 6.0).max(40.0), 28.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(nombre).size(12.5).strong().color(Color32::from_gray(230))).truncate());
+                if !movil {
+                    let txt = match self.mix_analisis_avance() {
+                        Some((h, t)) => format!("Analizando {h}/{t}"),
+                        None => format!("{n_canciones} canciones"),
+                    };
+                    ui.label(RichText::new(txt).size(10.5).color(DIM))
+                        .on_hover_text("El BPM y el tono de las canciones de esta carpeta se calculan solos y quedan guardados");
+                }
+            });
+            self.mix_buscador(ui, Vec2::new(w_buscar, 28.0), movil);
+        });
+        ui.add_space(3.0);
+        // qué se ve: con búsqueda, lo de esta carpeta y lo de sus subcarpetas que coincida
+        let palabras: Vec<String> = sin_tildes(&self.mix.buscar).split_whitespace().map(|w| w.to_string()).collect();
+        let coincide = |n: &str| {
+            let n = sin_tildes(n);
+            palabras.iter().all(|w| n.contains(w.as_str()))
+        };
+        let filas: Vec<(String, PathBuf, bool)> = if palabras.is_empty() {
+            todas
+        } else {
+            if self.mix.todas_sub.as_ref().is_none_or(|(p, _)| *p != d) {
+                self.mix.todas_sub = Some((d.clone(), canciones_dentro(&d)));
+            }
+            let mut v: Vec<(String, PathBuf, bool)> = todas.into_iter().filter(|(n, _, dir)| *dir && coincide(n)).collect();
+            if let Some((_, sub)) = &self.mix.todas_sub {
+                v.extend(sub.iter().filter(|(n, _)| coincide(n)).map(|(n, p)| (n.clone(), p.clone(), false)));
+            }
+            v
+        };
+        self.mix.visibles = filas.iter().filter(|x| !x.2).map(|x| x.1.clone()).collect();
         // columnas
         let ancho = ui.available_width();
         let cols: Vec<(&str, f32)> = if movil {
-            vec![("TÍTULO", 0.62), ("BPM", 0.14), ("", 0.24)]
+            vec![("TÍTULO", 0.78), ("BPM", 0.22)]
         } else {
-            vec![("TÍTULO", 0.36), ("ARTISTA", 0.24), ("BPM", 0.08), ("TONO", 0.12), ("DURACIÓN", 0.08), ("", 0.12)]
+            vec![("TÍTULO", 0.40), ("ARTISTA", 0.27), ("BPM", 0.09), ("TONO", 0.13), ("DURACIÓN", 0.11)]
         };
         let xs: Vec<f32> = cols.iter().scan(0.0, |acc, (_, f)| {
             let x = *acc;
@@ -1984,18 +2253,22 @@ impl StudioApp {
                 ui.painter().text(Pos2::new(r.left() + xs[i] + 6.0, r.center().y), Align2::LEFT_CENTER, *n, FontId::proportional(9.5), Color32::from_gray(120));
             }
         }
-        let filtro = self.mix.buscar.to_lowercase();
+        if filas.is_empty() {
+            ui.add_space(14.0);
+            ui.vertical_centered(|ui| {
+                let t = if palabras.is_empty() { "No hay canciones en esta carpeta".to_string() } else { format!("Nada con «{}» en esta carpeta ni en sus subcarpetas", self.mix.buscar.trim()) };
+                ui.label(RichText::new(t).size(12.0).color(Color32::from_gray(120)));
+            });
+            return;
+        }
         egui::ScrollArea::vertical().id_salt("mix_lista").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut k = 0;
             for (n, ruta, dir) in filas {
-                if !filtro.is_empty() && !n.to_lowercase().contains(&filtro) {
-                    continue;
-                }
                 k += 1;
                 // en la PC las canciones se arrastran a un plato; en el teléfono arrastrar es desplazar la lista
                 let sentido = if dir || movil { Sense::click() } else { Sense::click_and_drag() };
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(ancho, 24.0), sentido);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ancho, if movil { 30.0 } else { 24.0 }), sentido);
                 let cargado: Option<usize> = (0..2).find(|&p| self.mix.platos[p].pista.as_ref().is_some_and(|t| t.ruta == ruta));
                 let pa = ui.painter().clone();
                 if resp.hovered() {
@@ -2007,9 +2280,12 @@ impl StudioApp {
                     pa.vline(r.left() + 1.0, r.y_range().shrink(4.0), Stroke::new(3.0, color_plato(p)));
                 }
                 // la primera columna deja lugar al ícono
+                let en_cola = self.mix.cola.iter().position(|c| *c == ruta);
+                // a la derecha del título, la etiqueta «COLA n»
+                let w_tag = if en_cola.is_some() { 52.0 } else { 0.0 };
                 let celda = |i: usize, s: &str, col: Color32| {
                     let extra = if i == 0 { 24.0 } else { 0.0 };
-                    let w = cols[i].1 * ancho - 10.0 - extra;
+                    let w = cols[i].1 * ancho - 10.0 - extra - if i == 0 { w_tag } else { 0.0 };
                     let mut s = s.to_string();
                     while s.chars().count() > 2 && pa.layout_no_wrap(s.clone(), FontId::proportional(12.0), col).size().x > w {
                         let n = s.chars().count();
@@ -2024,6 +2300,7 @@ impl StudioApp {
                     if resp.clicked() {
                         self.mix.carpeta = Some(ruta.clone());
                         self.mix.lista = None;
+                        self.mix.buscar.clear();
                     }
                     continue;
                 }
@@ -2032,7 +2309,7 @@ impl StudioApp {
                 // el disquito es el botón de escucha previa: suena desde el principio; otra vez,
                 // se calla y vuelve al principio
                 let disco = Rect::from_center_size(c_icono, Vec2::splat(22.0));
-                let dresp = ui.interact(disco, ui.id().with(("mix_disco", &ruta)), Sense::click());
+                let dresp = ui.interact(disco, ui.scope_id().with(("mix_disco", &ruta)), Sense::click());
                 mano(ui, &dresp);
                 let previa: Option<Option<f32>> = self.mix_previa_estado().filter(|(r, _)| *r == ruta.as_path()).map(|(_, a)| a);
                 let giro = match previa {
@@ -2067,14 +2344,17 @@ impl StudioApp {
                     self.mix_previa(&ruta);
                 }
                 resp.dnd_set_drag_payload(CancionArrastrada { ruta: ruta.clone(), nombre: if artista.is_empty() { titulo.clone() } else { format!("{artista} - {titulo}") } });
-                let info = self.mix.info.get(&ruta).cloned();
+                let info = self.mix_info(&ruta);
                 let blanco = Color32::from_gray(225);
                 let gris = Color32::from_gray(150);
-                // las que ya sonaron salen más apagadas y con una marca
-                if self.mix.tocadas.contains(&ruta) {
-                    celda(0, &format!("{titulo}  · ya sonó"), Color32::from_gray(120));
-                } else {
-                    celda(0, &titulo, blanco);
+                // las que ya sonaron salen más apagadas; las de la cola llevan su número
+                let marca = if self.mix.tocadas.contains(&ruta) && en_cola.is_none() { "  · ya sonó" } else { "" };
+                let col_titulo = if marca.is_empty() { blanco } else { Color32::from_gray(120) };
+                celda(0, &format!("{titulo}{marca}"), col_titulo);
+                if let Some(i) = en_cola {
+                    let rt = Rect::from_min_size(Pos2::new(r.left() + xs[1] - w_tag - 2.0, r.center().y - 8.0), Vec2::new(w_tag - 6.0, 16.0));
+                    pa.rect_filled(rt, 8, Color32::from_gray(48));
+                    pa.text(rt.center(), Align2::CENTER_CENTER, format!("COLA {}", i + 1), FontId::proportional(9.5), Color32::from_gray(225));
                 }
                 if movil {
                     celda(1, &info.as_ref().map(|i| format!("{:.0}", i.0)).unwrap_or_default(), gris);
@@ -2084,47 +2364,114 @@ impl StudioApp {
                     celda(3, &info.as_ref().map(|i| i.1.split(" · ").last().unwrap_or("").to_string() + " " + i.1.split(" · ").next().unwrap_or("")).unwrap_or_default(), gris);
                     celda(4, &info.as_ref().map(|i| mmss(i.2).split('.').next().unwrap_or("").to_string()).unwrap_or_default(), gris);
                 }
-                // acciones: A · B · cola (a la derecha de la fila)
-                let ult = cols.len() - 1;
-                let x0 = r.left() + xs[ult] + 4.0;
-                let bots = [("A", Some(ROJO)), ("B", Some(CIAN)), ("+", None)];
-                let wb = ((cols[ult].1 * ancho - 12.0) / 3.0).clamp(18.0, 30.0);
-                for (j, (t, c)) in bots.iter().enumerate() {
-                    let br = Rect::from_min_size(Pos2::new(x0 + j as f32 * (wb + 3.0), r.top() + 3.0), Vec2::new(wb, 18.0));
-                    let bresp = ui.interact(br, ui.id().with(("mix_fila", &ruta, j)), Sense::click());
-                    let en_cola = j == 2 && self.mix.cola.contains(&ruta);
-                    let encendido = (j < 2 && cargado == Some(j)) || en_cola;
-                    let fondo = match (c, encendido, bresp.hovered()) {
-                        (Some(c), true, _) => *c,
-                        (Some(c), false, true) => c.gamma_multiply(0.5),
-                        (None, true, _) => Color32::from_gray(220),
-                        (_, _, true) => Color32::from_gray(60),
-                        _ => Color32::from_gray(32),
-                    };
-                    pa.rect_filled(br, 3, fondo);
-                    let tc = if encendido { letra_sobre(fondo) } else { Color32::from_gray(210) };
-                    pa.text(br.center(), Align2::CENTER_CENTER, *t, FontId::proportional(11.0), tc);
-                    let ayuda = match j {
-                        0 => "Cargar en el plato A",
-                        1 => "Cargar en el plato B",
-                        _ => "Agregar a la cola de AutoMix",
-                    };
-                    if bresp.on_hover_text(ayuda).clicked() {
-                        if j < 2 {
-                            self.mix_pedir_cargar(j, ruta.clone());
-                        } else if !en_cola {
-                            self.mix.cola.push(ruta.clone());
+                // cargar o mandar a la cola: en la PC con clic derecho (o arrastrando, o doble clic);
+                // en el teléfono, tocando la canción
+                let menu = |this: &mut Self, ui: &mut Ui| {
+                    ui.set_min_width(200.0);
+                    for p in 0..2 {
+                        let t = format!("Cargar en el plato {}", if p == 0 { "A" } else { "B" });
+                        if ui.add(egui::Button::new(RichText::new(t).color(color_plato(p)))).clicked() {
+                            this.mix_pedir_cargar(p, ruta.clone());
+                            ui.close();
                         }
                     }
-                }
-                if resp.double_clicked() {
-                    // doble clic: al plato que no está sonando
-                    if let Some(p) = (0..2).find(|&p| !self.mix_sonando(p)) {
-                        self.mix_cargar(p, ruta.clone());
+                    if en_cola.is_some() {
+                        if ui.button("Quitar de la cola de AutoMix").clicked() {
+                            this.mix.cola.retain(|c| *c != ruta);
+                            ui.close();
+                        }
+                    } else if ui.button("Agregar a la cola de AutoMix").clicked() {
+                        this.mix.cola.push(ruta.clone());
+                        ui.close();
                     }
+                };
+                if movil {
+                    egui::Popup::menu(&resp).show(|ui| menu(self, ui));
+                } else {
+                    let resp = resp.on_hover_text("Arrástrala a un plato o a la cola · doble clic: al plato que no suena · clic derecho: más opciones");
+                    if resp.double_clicked() {
+                        if let Some(p) = (0..2).find(|&p| !self.mix_sonando(p)) {
+                            self.mix_cargar(p, ruta.clone());
+                        }
+                    }
+                    resp.context_menu(|ui| menu(self, ui));
                 }
             }
         });
+    }
+
+    /// Buscador de la lista: bien a la vista, con lupa y × para borrar. Ctrl+F lo enfoca.
+    fn mix_buscador(&mut self, ui: &mut Ui, tam: Vec2, movil: bool) {
+        let (r, _) = ui.allocate_exact_size(tam, Sense::hover());
+        let id = ui.scope_id().with("mix_buscar");
+        let enfocado = ui.memory(|m| m.has_focus(id));
+        let hay = !self.mix.buscar.is_empty();
+        let pa = ui.painter();
+        pa.rect_filled(r, r.height() * 0.5, Color32::from_gray(if enfocado { 34 } else { 26 }));
+        pa.rect_stroke(r, r.height() * 0.5, Stroke::new(if enfocado { 1.5 } else { 1.0 }, Color32::from_gray(if enfocado { 210 } else if hay { 150 } else { 72 })), StrokeKind::Inside);
+        // lupa
+        let c = Pos2::new(r.left() + 16.0, r.center().y - 1.0);
+        let col = Color32::from_gray(if enfocado || hay { 230 } else { 170 });
+        pa.circle_stroke(c, 5.0, Stroke::new(1.6, col));
+        pa.line_segment([c + Vec2::new(3.6, 3.6), c + Vec2::new(7.5, 7.5)], Stroke::new(1.8, col));
+        let w_x = if hay { 26.0 } else { 6.0 };
+        let r_txt = Rect::from_min_max(Pos2::new(r.left() + 28.0, r.top() + 2.0), Pos2::new(r.right() - w_x, r.bottom() - 2.0));
+        let pista = if movil { "Buscar…" } else { "Buscar canción o artista  (Ctrl+F)" };
+        let te = egui::TextEdit::singleline(&mut self.mix.buscar)
+            .id(id)
+            .frame(Frame::NONE)
+            .hint_text(RichText::new(pista).color(Color32::from_gray(125)))
+            .text_color(Color32::WHITE)
+            .font(FontId::proportional(12.5))
+            .align(Align2::LEFT_CENTER)
+            .desired_width(r_txt.width());
+        let resp = ui.put(r_txt, te);
+        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.mix.buscar.clear();
+            resp.surrender_focus();
+        }
+        if !movil && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+            resp.request_focus();
+        }
+        if hay {
+            let rx = Rect::from_center_size(Pos2::new(r.right() - 15.0, r.center().y), Vec2::splat(20.0));
+            let bx = ui.interact(rx, id.with("x"), Sense::click());
+            mano(ui, &bx);
+            ui.painter().circle_filled(rx.center(), 8.0, Color32::from_gray(if bx.hovered() { 80 } else { 55 }));
+            let s = 3.2;
+            for (a, b) in [(Vec2::new(-s, -s), Vec2::new(s, s)), (Vec2::new(-s, s), Vec2::new(s, -s))] {
+                ui.painter().line_segment([rx.center() + a, rx.center() + b], Stroke::new(1.4, Color32::WHITE));
+            }
+            if bx.on_hover_text("Borrar la búsqueda (Esc)").clicked() {
+                self.mix.buscar.clear();
+            }
+        }
+    }
+
+    /// Botón ancho de la cola: «Pasar esta carpeta» (con +) o «Quitar» (con −).
+    fn mix_boton_carpeta(&mut self, ui: &mut Ui, txt: &str, quitar: bool) -> Response {
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+        mano(ui, &resp);
+        let pa = ui.painter();
+        let fondo = if quitar { Color32::from_gray(if resp.hovered() { 44 } else { 30 }) } else { Color32::from_gray(if resp.hovered() { 245 } else { 225 }) };
+        let letra = if quitar { Color32::from_gray(220) } else { Color32::from_gray(18) };
+        pa.rect_filled(r, 6, fondo);
+        if quitar {
+            pa.rect_stroke(r, 6, Stroke::new(1.0, Color32::from_gray(70)), StrokeKind::Inside);
+        }
+        // ícono: tres rayitas (la lista) y un + o −
+        let x = r.left() + 12.0;
+        for k in 0..3 {
+            let y = r.center().y - 4.0 + k as f32 * 4.0;
+            pa.hline(x..=(x + if k == 2 { 6.0 } else { 10.0 }), y, Stroke::new(1.4, letra));
+        }
+        let c = Pos2::new(x + 11.0, r.center().y + 4.0);
+        pa.hline((c.x - 2.5)..=(c.x + 2.5), c.y, Stroke::new(1.4, letra));
+        if !quitar {
+            pa.vline(c.x, (c.y - 2.5)..=(c.y + 2.5), Stroke::new(1.4, letra));
+        }
+        pa.text(Pos2::new(x + 22.0, r.center().y), Align2::LEFT_CENTER, txt, FontId::proportional(12.0), letra);
+        resp
     }
 
     /// Cola de AutoMix (columna de la derecha).
@@ -2143,11 +2490,46 @@ impl StudioApp {
             ui.label(RichText::new("Cruce").size(10.5).color(DIM));
             ui.add(egui::Slider::new(&mut self.mix.automix_s, 2.0..=30.0).suffix(" s")).on_hover_text("Cuántos segundos dura el paso de una canción a la otra");
         });
+        // la carpeta del medio entera (solo las canciones que se ven) a la cola, o fuera de ella
+        let vis: Vec<PathBuf> = self.mix.visibles.clone();
+        if !vis.is_empty() {
+            let faltan: Vec<PathBuf> = vis.iter().filter(|r| !self.mix.cola.contains(r)).cloned().collect();
+            let buscando = !self.mix.buscar.trim().is_empty();
+            let (txt, ayuda) = if faltan.is_empty() {
+                (
+                    format!("Quitar {} de la cola ({})", if buscando { "las encontradas" } else { "esta carpeta" }, vis.len()),
+                    "Saca de la cola las canciones que se ven en la lista del medio",
+                )
+            } else {
+                (
+                    format!("Pasar {} a la cola ({})", if buscando { "las encontradas" } else { "esta carpeta" }, faltan.len()),
+                    "Agrega al final de la cola todas las canciones que se ven en la lista del medio (las que ya están no se repiten)",
+                )
+            };
+            let quitar = faltan.is_empty();
+            if self.mix_boton_carpeta(ui, &txt, quitar).on_hover_text(ayuda).clicked() {
+                if quitar {
+                    self.mix.cola.retain(|r| !vis.contains(r));
+                } else {
+                    self.mix.cola.extend(faltan);
+                }
+            }
+            ui.add_space(2.0);
+        }
         if self.mix.cola.is_empty() {
             ui.add_space(6.0);
-            ui.label(RichText::new("Arrastra canciones aquí o toca «+» en la lista para ponerlas en la cola.").size(11.0).color(DIM));
+            let t = if self.mix.visibles.is_empty() { "Elige una carpeta y pásala entera a la cola, o arrastra canciones aquí (también con clic derecho en una canción)." } else { "Arrastra canciones aquí o usa el botón de arriba (también con clic derecho en una canción)." };
+            ui.label(RichText::new(t).size(11.0).color(DIM));
             return;
         }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} en la cola", self.mix.cola.len())).size(10.5).color(DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("Vaciar").size(10.5)).small()).on_hover_text("Saca todas las canciones de la cola").clicked() {
+                    self.mix.cola.clear();
+                }
+            });
+        });
         let mut quitar = None;
         let mut subir = None;
         egui::ScrollArea::vertical().id_salt("mix_cola").auto_shrink([false, false]).show(ui, |ui| {

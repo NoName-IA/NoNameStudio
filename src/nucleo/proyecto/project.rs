@@ -64,10 +64,12 @@ pub enum Inst {
     Crash,
     /// NN Banco: 128 instrumentos reales (General MIDI) y una batería
     Banco,
+    /// Laboratorio de sonido: sintetizador de módulos unidos con cables
+    Lab,
 }
 
 impl Inst {
-    pub const ALL: [Inst; 23] = [
+    pub const ALL: [Inst; 24] = [
         Inst::Kick,
         Inst::Snare,
         Inst::Clap,
@@ -87,6 +89,7 @@ impl Inst {
         Inst::Bass,
         Inst::Bell,
         Inst::Synth,
+        Inst::Lab,
         Inst::Banco,
         Inst::Vocal,
         Inst::Sampler,
@@ -124,6 +127,7 @@ impl Inst {
             Inst::Ride => "Ride",
             Inst::Crash => "Crash",
             Inst::Banco => "NN Banco",
+            Inst::Lab => "Laboratorio",
         }
     }
     /// Canales que se escriben con el piano roll.
@@ -204,6 +208,9 @@ pub struct Channel {
     /// instrumento de NN Banco (0..127 de General MIDI, 128 = batería)
     #[serde(default)]
     pub gm: u16,
+    /// parche del Laboratorio de sonido (solo canales Lab)
+    #[serde(default)]
+    pub lab: crate::modular::Parche,
 }
 
 impl Channel {
@@ -239,6 +246,7 @@ impl Channel {
             entrada: 0,
             congelado: 0,
             gm: 0,
+            lab: if inst == Inst::Lab { crate::modular::Parche::fabrica(0) } else { Default::default() },
         }
     }
 }

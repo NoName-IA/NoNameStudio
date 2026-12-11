@@ -671,6 +671,8 @@ impl Motor {
             let g_pedida = ganancia_vol(d.k.vol) * d.k.gain * cruce(lado);
             let activo = d.sonando || d.scratch.is_some() || d.freno.is_some() || d.patron.is_some();
             let beat_s = 60.0 / d.k.bpm.clamp(40.0, 250.0);
+            // tiempo de verdad con la velocidad del plato (para que los ecos caigan en el tiempo)
+            let beat_real = beat_s / d.k.tempo.max(0.05);
             for (f, mo) in mezcla_out.iter_mut().enumerate() {
                 // velocidad de este cuadro
                 let mut vel = if d.sonando { (d.k.tempo + d.empujon) as f64 } else { 0.0 };
@@ -788,7 +790,9 @@ impl Motor {
                     }
                     s[c] = x;
                 }
-                // efectos
+                // efectos: los que se mueven solos van atados a los tiempos de la canción (no a un
+                // reloj aparte), así caen siempre en el compás y dos platos en sync se mueven juntos
+                let fase_c = (d.pos / buf.sr as f64 - d.k.primer_beat as f64) / beat_s as f64;
                 let fx = &mut d.fx;
                 for e in 0..N_FX {
                     let dest = if d.k.fx[e] { 1.0 } else { 0.0 };
@@ -797,7 +801,7 @@ impl Motor {
                 if fx.mezcla[0] > 1e-4 {
                     // eco a 3/4 de tiempo, con la cola que se apaga sola
                     let n = fx.eco.len();
-                    let dl = ((beat_s * 0.75 * sr) as usize).clamp(1, n - 1);
+                    let dl = ((beat_real * 0.75 * sr) as usize).clamp(1, n - 1);
                     let r = fx.eco[(fx.eco_w + n - dl) % n];
                     let fb = 0.35 + 0.4 * d.k.fx_cant[0];
                     fx.eco[fx.eco_w] = [s[0] + r[1] * fb, s[1] + r[0] * fb];
@@ -809,7 +813,7 @@ impl Motor {
                 fx.eco_w = (fx.eco_w + 1) % fx.eco.len();
                 if fx.mezcla[1] > 1e-4 {
                     let n = fx.flanger.len();
-                    fx.fl_fase = (fx.fl_fase + 1.0 / (beat_s * 8.0 * sr)) % 1.0;
+                    fx.fl_fase = (fase_c / 8.0).rem_euclid(1.0) as f32;
                     let prof = (n - 2) as f32 * (0.15 + 0.85 * d.k.fx_cant[1]);
                     let dl = 1.0 + prof * 0.5 * (1.0 - (std::f32::consts::TAU * fx.fl_fase).cos());
                     let pos = (fx.fl_w as f32 + n as f32 - dl).rem_euclid(n as f32);
@@ -825,7 +829,7 @@ impl Motor {
                 }
                 if fx.mezcla[2] > 1e-4 {
                     // filtro que abre y cierra cada 4 tiempos; la cantidad = cuánto se mueve
-                    fx.barrido_fase = (fx.barrido_fase + d.k.tempo.max(0.05) as f64 / (beat_s as f64 * 4.0 * sr as f64)) % 1.0;
+                    fx.barrido_fase = (fase_c / 4.0).rem_euclid(1.0);
                     if fx.barrido_n % 32 == 0 {
                         let lfo = 0.5 - 0.5 * (std::f64::consts::TAU * fx.barrido_fase).cos() as f32;
                         let abre = 1.0 - lfo * (0.35 + 0.65 * d.k.fx_cant[2]);
@@ -879,7 +883,7 @@ impl Motor {
                 let tempo_fx = d.k.tempo.max(0.05) as f64;
                 if fx.mezcla[6] > 1e-4 {
                     // phaser: 4 pasatodos que se corren despacio, con un poco de realimentación
-                    fx.ph_fase = (fx.ph_fase + tempo_fx / (beat_s as f64 * 8.0 * sr as f64)) % 1.0;
+                    fx.ph_fase = (fase_c / 8.0).rem_euclid(1.0);
                     let lfo = 0.5 - 0.5 * (std::f64::consts::TAU * fx.ph_fase).cos() as f32;
                     let hz = 300.0 * (1.0 + lfo * (2.0 + 8.0 * d.k.fx_cant[6]));
                     let t = (std::f32::consts::PI * hz / sr).tan();
@@ -903,7 +907,7 @@ impl Motor {
                     // ping-pong: eco a medio tiempo que salta de izquierda a derecha
                     let n = fx.pp.len();
                     if fx.mezcla[7] > 1e-4 {
-                        let dl = ((beat_s * 0.5 * sr) as usize).clamp(1, n - 1);
+                        let dl = ((beat_real * 0.5 * sr) as usize).clamp(1, n - 1);
                         let r = fx.pp[(fx.pp_w + n - dl) % n];
                         let fb = 0.3 + 0.45 * d.k.fx_cant[7];
                         fx.pp[fx.pp_w] = [(s[0] + s[1]) * 0.5 + r[1] * fb, r[0] * fb];
@@ -916,7 +920,7 @@ impl Motor {
                 }
                 if fx.mezcla[8] > 1e-4 {
                     // wah: pasabanda que sube y baja una vez por tiempo
-                    fx.wah_fase = (fx.wah_fase + tempo_fx / (beat_s as f64 * sr as f64)) % 1.0;
+                    fx.wah_fase = fase_c.rem_euclid(1.0);
                     if fx.wah_n % 32 == 0 {
                         let lfo = 0.5 - 0.5 * (std::f64::consts::TAU * fx.wah_fase).cos() as f32;
                         let hz = 350.0 * (1.0 + lfo * (2.0 + 6.0 * d.k.fx_cant[8]));

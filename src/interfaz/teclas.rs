@@ -130,6 +130,8 @@ pub(super) const ACCIONES: &[(&str, &str, &str, usize)] = &[
     ("mixer", "Mixer", "F3", 2),
     ("pads", "Pads", "F4", 2),
     ("mixengine", "MixEngine (mezclar como DJ)", "F5", 2),
+    ("laboratorio", "Laboratorio de sonido", "F6", 2),
+    ("video", "Video para redes", "F7", 2),
     ("microfono", "Panel del micrófono", "Ctrl+M", 2),
     ("letras", "Letras y notas", "Ctrl+L", 2),
     ("ajustes", "Ajustes", "Ctrl+Comma", 2),

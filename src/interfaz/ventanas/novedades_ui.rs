@@ -3,7 +3,7 @@
 //! El texto sale de NOVEDADES.md (el mismo que se publica en GitHub con cada versión).
 use super::*;
 
-const TEXTO: &str = include_str!("../NOVEDADES.md");
+const TEXTO: &str = include_str!("../../../NOVEDADES.md");
 
 /// Una versión: número y sus apartados (título y puntos).
 struct Version {

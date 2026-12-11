@@ -67,6 +67,9 @@ pub(super) struct PlatoUi {
     anterior: Option<(PathBuf, f64)>,
     /// al terminar de cargar, ir aquí en vez de al primer golpe
     ir_al_cargar: Option<f64>,
+    /// se está actualizando tu canción del estudio: al terminar se recupera lo que tenía el plato
+    /// (si sonaba, la velocidad y los cues)
+    al_actualizar: Option<(bool, f32, [Option<f64>; 8])>,
 }
 
 #[derive(Default)]
@@ -79,6 +82,10 @@ pub(super) struct MixEngine {
     carpeta: Option<PathBuf>,
     lista: Option<(PathBuf, Vec<(String, PathBuf, bool)>)>,
     buscar: String,
+    /// canciones de la carpeta y sus subcarpetas (para buscar): (carpeta, [(nombre, ruta)])
+    todas_sub: Option<(PathBuf, Vec<(String, PathBuf)>)>,
+    /// canciones que se ven ahora en la lista del medio (para pasarlas juntas a AutoMix)
+    visibles: Vec<PathBuf>,
     /// pestaña de abajo: 0 Canciones, 1 Cola de AutoMix
     pestana: u8,
     cola: Vec<PathBuf>,
@@ -98,6 +105,16 @@ pub(super) struct MixEngine {
     ver_lista: bool,
     /// lo que ya se sabe de cada canción cargada: BPM, tonalidad y duración (para la lista)
     info: std::collections::HashMap<PathBuf, (f32, String, f64)>,
+    /// lo que se recuerda de sesiones anteriores (BPM, tono y duración, en `biblioteca.json`)
+    biblio: Option<crate::biblioteca::Biblioteca>,
+    /// análisis en segundo plano de las canciones de la carpeta abierta
+    analizador: Option<crate::biblioteca::Analizador>,
+    /// huella de tu proyecto cuando se preparó «tu canción» para cada plato
+    huella_mi_cancion: [Option<u64>; 2],
+    /// tu canción cambió en el estudio desde que se preparó para el plato
+    pub mi_cancion_cambio: [bool; 2],
+    /// cuándo se revisó por última vez si tu canción cambió (segundos de la interfaz)
+    revisado_t: f64,
     /// dónde quedó dibujado cada plato en el último cuadro (el plato y su onda de arriba):
     /// Espacio pausa el plato que tiene el ratón encima y ahí se sueltan las canciones arrastradas
     zonas: [[Option<Rect>; 2]; 2],
@@ -127,16 +144,31 @@ pub(super) struct MixEngine {
     transicion: Option<Transicion>,
     /// estilo de la transición (índice de `ESTILOS`) y su largo en tiempos
     pub trans_estilo: u8,
+    /// abrir el panel de los audífonos en el próximo cuadro (al encenderlos)
+    abrir_audifonos: bool,
     pub trans_largo: f32,
 }
 
-/// Estilos de transición: (nombre, explicación).
-pub(super) const ESTILOS: [(&str, &str); 4] = [
-    ("Suave", "Entra la otra canción sin graves, a la mitad se cambian los graves de una a la otra y el crossfader pasa despacio. La mezcla de siempre."),
-    ("Filtro", "La canción que sale se va quedando sin graves con el filtro mientras la nueva se abre desde lo oscuro."),
-    ("Eco", "La nueva entra sin graves y, al final, la que sale se va con un eco al ritmo mientras la nueva se queda sola."),
+/// Estilos de transición: (nombre, explicación). Todos entran al empezar un compás y sus cambios
+/// caen en los compases de la canción que sale.
+pub(super) const ESTILOS: [(&str, &str); 11] = [
+    ("Suave", "La nueva entra sin graves, a la mitad se cambian los graves de una a la otra y el crossfader pasa despacio. La mezcla de siempre."),
+    ("Filtro", "La que sale se va quedando sin graves con el filtro mientras la nueva se abre desde lo oscuro."),
+    ("Eco", "La nueva entra sin graves y, en el último compás, la que sale se va con un eco al ritmo."),
+    ("Ping-pong", "Como Eco, pero la cola salta de izquierda a derecha a medio tiempo."),
+    ("Reverb", "La que sale se va lavando en una sala cada vez más grande y queda flotando mientras entra la nueva."),
+    ("Barrido", "Flanger y filtro suben en la que sale mientras la nueva se abre: un barrido largo de avión."),
+    ("Tartamudeo", "En el último compás la que sale repite un trozo cada vez más corto (1, ½, ¼ y ⅛ de tiempo) y entra la nueva de golpe."),
+    ("Cortes", "La que sale se corta al ritmo, cada vez más rápido (½, ¼ y ⅛ de tiempo), mientras entra la nueva."),
+    ("Subida", "Un barrido de ruido sube en la que sale y, al empezar el compás, cae la nueva entera, como un drop."),
+    ("Freno", "La nueva entra sin graves y, al empezar el compás, la que sale se frena como un tocadiscos que se apaga."),
     ("Corte", "Al empezar el compás entra la nueva de golpe y la que sale se apaga con un eco. Para cambios con energía."),
 ];
+
+/// Estilos que dejan una cola (eco, reverb, freno): al terminar el crossfader queda un rato al medio.
+fn con_cola(estilo: u8) -> bool {
+    matches!(estilo, 2 | 3 | 4 | 8 | 9 | 10)
+}
 
 /// Una transición automática de un plato al otro, contada en tiempos de la canción que sale.
 #[derive(Clone)]
@@ -154,6 +186,13 @@ pub(super) struct Transicion {
     fin: Option<f64>,
     /// dónde dejó el crossfader en el último cuadro (si lo mueves a mano, se cancela)
     cruce_puesto: f32,
+    /// tartamudeo: con el bucle puesto la posición no avanza, así que se cuenta con el reloj
+    /// (hora en que empezó, tiempo de la transición en ese momento, segundos de un tiempo)
+    reloj: Option<(f64, f64, f64)>,
+    /// tartamudeo: bucle que está puesto (etapa 0..3)
+    etapa: Option<u8>,
+    /// cuánto va (0..1); None mientras espera el compás
+    avance: Option<f32>,
 }
 
 /// Lado del crossfader de cada plato (A = -1, B = 1).
@@ -178,6 +217,14 @@ fn restaurar(k: &mut Perillas, k0: &Perillas) {
 /// Ruta de mentira con la que se reconoce «tu canción» del estudio cargada en un plato.
 pub(super) const RUTA_MI_CANCION: &str = "<tu canción del estudio>";
 
+/// Segundos de silencio que hay que poner antes de una canción para que su primer golpe caiga en
+/// el comienzo de un compás de 4 tiempos.
+pub(super) fn silencio_hasta_compas(primer_beat: f64, bpm: f32) -> f64 {
+    let compas = 4.0 * 60.0 / bpm.max(1.0) as f64;
+    let sobra = primer_beat.max(0.0).rem_euclid(compas);
+    if sobra < 0.002 || compas - sobra < 0.002 { 0.0 } else { compas - sobra }
+}
+
 /// Canción que se va arrastrando desde la lista hacia un plato.
 #[derive(Clone)]
 pub(super) struct CancionArrastrada {
@@ -195,6 +242,12 @@ mod vista;
 impl StudioApp {
     /// F5 o la pestaña: entra o sale de MixEngine.
     pub(super) fn alternar_mix(&mut self) {
+        if !self.mix.abierto && self.lab.abierto {
+            self.alternar_lab();
+        }
+        if !self.mix.abierto && self.video.abierto {
+            self.alternar_video();
+        }
         self.mix.abierto = !self.mix.abierto;
         if self.mix.abierto {
             if self.mix.zoom_s == 0.0 {
@@ -213,10 +266,14 @@ impl StudioApp {
                 d.k_env = None;
             }
             self.mix.mezcla_env = None;
+            if self.mix.biblio.is_none() {
+                self.mix.biblio = Some(crate::biblioteca::Biblioteca::abrir(&self.plat.data_dir));
+            }
             self.msg = "MixEngine: carga canciones en los platos A y B (abajo) · F5 vuelve al estudio.".into();
         } else {
             // al volver al estudio se calla la escucha previa
             self.mix_previa_parar();
+            self.mix_guardar_biblio();
             if !self.mix.platos.iter().enumerate().any(|(i, _)| dj::estado().sonando[i].load(Ordering::Relaxed)) {
                 dj::enviar(DjCmd::Dormir);
             }
@@ -514,8 +571,7 @@ impl StudioApp {
         if tr.fin.is_some() {
             return Some(Some(1.0));
         }
-        let b = self.mix_tiempo(tr.desde);
-        Some((b >= tr.inicio).then(|| ((b - tr.inicio) / tr.largo.max(1e-3)).clamp(0.0, 1.0) as f32))
+        Some(tr.avance)
     }
 
     /// Tiempo (en tiempos desde el primer golpe) por donde va un plato.
@@ -525,10 +581,12 @@ impl StudioApp {
     }
 
     /// Botón «Transición»: pasa de la canción que suena a la del otro plato como lo haría un DJ.
-    /// La nueva se pone al mismo tempo, entra justo al empezar un compás y el cambio lo hacen solos
-    /// el crossfader, los graves, el filtro y el eco según el estilo. Otra vez = cancelar.
+    /// La nueva se pone al mismo tempo y en el mismo lugar del compás, entra justo al empezar un
+    /// compás y el cambio lo hacen solos el crossfader, los graves, el filtro y los efectos según el
+    /// estilo. Otra vez = cancelar.
     pub(super) fn mix_transicion(&mut self) {
         if let Some(tr) = self.mix.transicion.take() {
+            self.mix_transicion_quitar_bucle(&tr);
             if tr.fin.is_none() {
                 // cancelar: todo como estaba (el crossfader queda donde está)
                 for p in 0..2 {
@@ -538,7 +596,7 @@ impl StudioApp {
                 self.msg = "Transición cancelada.".into();
                 return;
             }
-            // la anterior ya había terminado (solo se apagaba su eco): se cierra y empieza otra
+            // la anterior ya había terminado (solo se apagaba su cola): se cierra y empieza otra
             restaurar(&mut self.mix.platos[tr.desde].k, &tr.k0[tr.desde]);
             self.mix.cruce_anim = None;
             self.mix.mezcla.cruce = lado_de(tr.hacia);
@@ -562,6 +620,11 @@ impl StudioApp {
         self.mix.cruce_anim = None;
         self.mix_soltar_roll(desde);
         self.mix_soltar_roll(hacia);
+        // un bucle puesto a mano en la que sale no la deja avanzar hasta el compás: se quita
+        if self.mix.platos[desde].bucle.is_some() {
+            self.mix.platos[desde].bucle = None;
+            dj::enviar(DjCmd::Bucle { p: desde, b: None });
+        }
         // la nueva al tempo de la que suena
         self.mix_sync(hacia);
         // empieza en el próximo compás de la que sale (con un poquito de margen)
@@ -572,11 +635,12 @@ impl StudioApp {
         if (inicio - b_out) * beat_out / tempo_out < 0.25 {
             inicio += 4.0;
         }
+        let beat_in = self.mix_beat(hacia);
+        let tempo_in = self.mix.platos[hacia].k.tempo.max(0.05) as f64;
+        let pb_in = self.mix.platos[hacia].pista.as_ref().map(|t| t.an.primer_beat).unwrap_or(0.0);
         if !sonando[hacia] {
             // la nueva arranca antes, sin que se oiga, para que su cue caiga justo en ese compás
             let espera = (inicio - b_out) * beat_out / tempo_out;
-            let tempo_in = self.mix.platos[hacia].k.tempo.max(0.05) as f64;
-            let beat_in = self.mix_beat(hacia);
             let cue = self.mix.platos[hacia].cue;
             let mut desde_s = cue - espera * tempo_in;
             while desde_s < 0.0 {
@@ -584,14 +648,22 @@ impl StudioApp {
             }
             self.mix_ir(hacia, desde_s);
             dj::enviar(DjCmd::Tocar { p: hacia, on: true });
+        } else {
+            // ya suena: se corre al mismo lugar del compás que la que sale (no solo del tiempo),
+            // así el primer golpe de cada compás cae junto en las dos
+            let b_in = (self.mix_pos(hacia) - pb_in) / beat_in;
+            let mut obj = (b_in / 4.0).floor() * 4.0 + b_out.rem_euclid(4.0);
+            if obj < 0.0 {
+                obj += 4.0;
+            }
+            self.mix_ir(hacia, (pb_in + obj * beat_in).max(0.0));
         }
-        let lado = |p: usize| if p == 0 { -1.0 } else { 1.0 };
-        self.mix.mezcla.cruce = lado(desde);
+        self.mix.mezcla.cruce = lado_de(desde);
         let k0 = [self.mix.platos[0].k, self.mix.platos[1].k];
         let estilo = self.mix.trans_estilo.min(ESTILOS.len() as u8 - 1);
         let mut largo = match estilo {
-            2 => (self.mix.trans_largo as f64).min(16.0),
-            3 => 1.0,
+            10 => 1.0,
+            2 | 3 => (self.mix.trans_largo as f64).min(16.0),
             _ => self.mix.trans_largo as f64,
         };
         // si a la canción que sale no le alcanza, la transición se acorta para terminar antes del final
@@ -602,39 +674,57 @@ impl StudioApp {
                 largo = largo.max(1.0f64.min(quedan.max(0.0)));
             }
         }
-        // la nueva entra sin graves (en «Corte» entra entera)
-        if estilo != 3 {
+        // la nueva entra sin graves (en «Corte» y «Subida» entra entera, de golpe)
+        if !matches!(estilo, 8 | 10) {
             self.mix.platos[hacia].k.eq[0] = -26.0;
         }
-        if estilo == 1 {
+        if matches!(estilo, 1 | 5) {
             self.mix.platos[hacia].k.filtro = -0.8;
         }
         self.mix.automix_pausa = false;
         self.mix.platos[hacia].estabilizar = true;
         self.mix.platos[hacia].volver_tempo = None;
-        self.mix.transicion = Some(Transicion { desde, hacia, estilo, largo, inicio, k0, fin: None, cruce_puesto: self.mix.mezcla.cruce });
+        self.mix.transicion = Some(Transicion { desde, hacia, estilo, largo, inicio, k0, fin: None, cruce_puesto: self.mix.mezcla.cruce, reloj: None, etapa: None, avance: None });
         self.msg = format!("Transición «{}» al plato {}: empieza en el próximo compás.", ESTILOS[estilo as usize].0, if hacia == 0 { "A" } else { "B" });
     }
 
-    /// Cada cuadro: mueve crossfader, graves, filtro y eco según por dónde va la canción que sale.
+    /// Tartamudeo: quita el bucle que la transición puso en la canción que sale.
+    fn mix_transicion_quitar_bucle(&mut self, tr: &Transicion) {
+        if tr.etapa.is_some() {
+            self.mix.platos[tr.desde].bucle = None;
+            dj::enviar(DjCmd::Bucle { p: tr.desde, b: None });
+        }
+    }
+
+    /// Prende un efecto de un plato para la transición y deja a la vista la página donde está.
+    fn mix_fx_trans(&mut self, p: usize, e: usize, cant: f32) {
+        if !self.mix.platos[p].k.fx[e] {
+            self.mix.platos[p].pagina_fx = (e / 5) as u8;
+        }
+        let k = &mut self.mix.platos[p].k;
+        k.fx[e] = true;
+        k.fx_cant[e] = cant;
+    }
+
+    /// Cada cuadro: mueve crossfader, graves, filtro y efectos según por dónde va la canción que sale.
     fn mix_transicion_paso(&mut self, ctx: &egui::Context) {
         let Some(tr) = self.mix.transicion.clone() else { return };
         ctx.request_repaint();
         let ahora = ctx.input(|i| i.time);
         let (a, b) = (tr.desde, tr.hacia);
         if let Some(t_fin) = tr.fin {
-            // eco y corte: el crossfader quedó al medio para que se oiga la cola del eco; después pasa
-            if tr.estilo >= 2 && ahora - t_fin > 2.5 && self.mix.cruce_anim.is_none() && (self.mix.mezcla.cruce - lado_de(b)).abs() > 0.01 {
+            // con cola: el crossfader quedó al medio para que se oiga el eco; después pasa
+            if con_cola(tr.estilo) && ahora - t_fin > 2.5 && self.mix.cruce_anim.is_none() && (self.mix.mezcla.cruce - lado_de(b)).abs() > 0.01 {
                 self.mix.cruce_anim = Some((ahora, self.mix.mezcla.cruce, lado_de(b), 1.0));
             }
-            // la que salió ya calló (o se apagó su eco): queda como estaba antes
+            // la que salió ya calló (o se apagó su cola): queda como estaba antes
             if ahora - t_fin > 4.0 {
                 restaurar(&mut self.mix.platos[a].k, &tr.k0[a]);
                 self.mix.transicion = None;
             }
             return;
         }
-        // si se paró alguno de los dos a mano, se cancela
+        // si se paró la nueva a mano, se cancela
         if !self.mix_sonando(b) || self.mix.platos[b].pista.is_none() {
             self.mix_transicion();
             return;
@@ -647,65 +737,149 @@ impl StudioApp {
             self.msg = "Transición cancelada: moviste el crossfader.".into();
             return;
         }
-        let b_out = self.mix_tiempo(a);
-        if b_out < tr.inicio && self.mix_sonando(a) {
+        let sonando_a = self.mix_sonando(a);
+        // tiempos desde que empezó (con el bucle del tartamudeo puesto, por reloj)
+        let u = match tr.reloj {
+            Some((t0, u0, seg)) => u0 + (ahora - t0) / seg,
+            None => self.mix_tiempo(a) - tr.inicio,
+        };
+        if u < 0.0 && sonando_a {
             return;
         }
-        let t = if tr.largo <= 0.0 { 1.0 } else { (b_out - tr.inicio) / tr.largo };
-        let t = if self.mix_sonando(a) { t } else { 1.0 };
-        let lado = lado_de;
-        let cruce = |u: f32| lado(a) + (lado(b) - lado(a)) * u;
+        let largo = tr.largo.max(1e-3);
+        let t = if tr.largo <= 0.0 || !sonando_a { 1.0 } else { (u / largo).clamp(0.0, 1.0) };
+        if let Some(x) = self.mix.transicion.as_mut() {
+            x.avance = Some(t as f32);
+        }
+        // la mitad y el último compás caen siempre al empezar un compás
+        let mitad = if largo >= 8.0 { ((largo / 2.0) / 4.0).floor() * 4.0 } else { largo / 2.0 };
+        let ultimo = if largo >= 8.0 { largo - 4.0 } else { largo * 0.5 };
+        let en_mitad = u >= mitad;
+        let en_ultimo = u >= ultimo;
+        let cruce = |x: f32| lado_de(a) + (lado_de(b) - lado_de(a)) * x;
         let (k0a, k0b) = (tr.k0[a], tr.k0[b]);
+        let graves_a_la_mitad = |me: &mut Self| {
+            me.mix.platos[b].k.eq[0] = if en_mitad { k0b.eq[0] } else { -26.0 };
+            me.mix.platos[a].k.eq[0] = if en_mitad { -26.0 } else { k0a.eq[0] };
+        };
+        let graves_al_final = |me: &mut Self| {
+            if en_ultimo {
+                me.mix.platos[a].k.eq[0] = -26.0;
+                me.mix.platos[b].k.eq[0] = k0b.eq[0];
+            }
+        };
+        let antes_del_ultimo = (u / ultimo.max(1e-3)).clamp(0.0, 1.0);
         match tr.estilo {
             // suave: crossfader despacio y a la mitad se cambian los graves
             0 => {
                 self.mix.mezcla.cruce = cruce(suave(t));
-                let mitad = t >= 0.5;
-                self.mix.platos[b].k.eq[0] = if mitad { k0b.eq[0] } else { -26.0 };
-                self.mix.platos[a].k.eq[0] = if mitad { -26.0 } else { k0a.eq[0] };
+                graves_a_la_mitad(self);
                 self.mix.platos[a].k.eq[2] = k0a.eq[2] - 8.0 * suave(t);
             }
             // filtro: la que sale se queda sin graves de a poco; la nueva se abre desde lo oscuro
             1 => {
                 self.mix.mezcla.cruce = cruce(suave(t));
-                self.mix.platos[a].k.filtro = 0.9 * (t.clamp(0.0, 1.0) as f32).powf(1.4);
+                self.mix.platos[a].k.filtro = 0.9 * (t as f32).powf(1.4);
                 self.mix.platos[b].k.filtro = -0.8 * (1.0 - suave(t / 0.6));
-                let mitad = t >= 0.5;
-                self.mix.platos[b].k.eq[0] = if mitad { k0b.eq[0] } else { -26.0 };
-                self.mix.platos[a].k.eq[0] = if mitad { -26.0 } else { k0a.eq[0] };
+                graves_a_la_mitad(self);
             }
-            // eco: la nueva entra sin graves; al final, eco en la que sale y crossfader de golpe
-            2 => {
-                if t < 0.75 {
-                    self.mix.mezcla.cruce = cruce(0.5 * suave(t / 0.75));
-                } else {
-                    self.mix.platos[a].k.fx[0] = true;
-                    self.mix.platos[a].k.fx_cant[0] = 0.75;
-                    self.mix.platos[a].k.eq[0] = -26.0;
-                    self.mix.platos[b].k.eq[0] = k0b.eq[0];
-                    self.mix.mezcla.cruce = cruce(0.5);
+            // eco / ping-pong: la nueva sube hasta el medio; en el último compás eco en la que sale
+            2 | 3 => {
+                self.mix.mezcla.cruce = cruce(0.5 * suave(antes_del_ultimo));
+                if en_ultimo {
+                    self.mix_fx_trans(a, if tr.estilo == 2 { 0 } else { 7 }, 0.75);
                 }
+                graves_al_final(self);
+            }
+            // reverb: la que sale se lava cada vez más y pierde graves; la nueva sube hasta el medio
+            4 => {
+                self.mix.mezcla.cruce = cruce(0.5 * suave(antes_del_ultimo));
+                self.mix_fx_trans(a, 4, 0.25 + 0.75 * t as f32);
+                self.mix.platos[a].k.filtro = 0.45 * suave(t);
+                graves_al_final(self);
+            }
+            // barrido: flanger y filtro suben en la que sale, la nueva se abre desde lo oscuro
+            5 => {
+                self.mix.mezcla.cruce = cruce(suave(t));
+                self.mix_fx_trans(a, 1, 0.3 + 0.7 * t as f32);
+                self.mix.platos[a].k.filtro = 0.85 * (t as f32).powf(1.5);
+                self.mix.platos[b].k.filtro = -0.8 * (1.0 - suave(t / 0.7));
+                graves_a_la_mitad(self);
+            }
+            // tartamudeo: la nueva sube hasta el medio sin graves; en el último compás la que sale
+            // repite un trozo de 1, ½, ¼ y ⅛ de tiempo (uno por tiempo) y al terminar entra la nueva
+            6 => {
+                self.mix.mezcla.cruce = cruce(0.5 * suave(antes_del_ultimo));
+                if en_ultimo && sonando_a {
+                    let resto = (largo - ultimo).max(1e-3);
+                    let etapa = (((u - ultimo) / resto * 4.0).floor() as i32).clamp(0, 3) as u8;
+                    if tr.etapa != Some(etapa) {
+                        let beat_out = self.mix_beat(a);
+                        let pb = self.mix.platos[a].pista.as_ref().map(|x| x.an.primer_beat).unwrap_or(0.0);
+                        let tam = [1.0, 0.5, 0.25, 0.125][etapa as usize];
+                        // el trozo empieza en el tiempo donde arranca esta etapa
+                        let b0 = tr.inicio + ultimo + resto * etapa as f64 / 4.0;
+                        let x0 = pb + b0 * beat_out;
+                        let z = (x0, x0 + tam * beat_out * (resto / 4.0).min(1.0));
+                        self.mix.platos[a].bucle = Some(z);
+                        dj::enviar(DjCmd::Bucle { p: a, b: Some(z) });
+                        let reloj = tr.reloj.unwrap_or((ahora, u, beat_out / self.mix.platos[a].k.tempo.max(0.05) as f64));
+                        if let Some(x) = self.mix.transicion.as_mut() {
+                            x.etapa = Some(etapa);
+                            x.reloj = Some(reloj);
+                        }
+                    }
+                    self.mix.platos[a].k.eq[0] = -26.0;
+                }
+            }
+            // cortes: la que sale se corta al ritmo cada vez más rápido
+            7 => {
+                self.mix.mezcla.cruce = cruce(suave(t));
+                let rapido = if t < 1.0 / 3.0 { 0.0 } else if t < 2.0 / 3.0 { 0.5 } else { 1.0 };
+                self.mix_fx_trans(a, 3, rapido);
+                graves_a_la_mitad(self);
+            }
+            // subida: ruido que sube y filtro que se cierra en la que sale; la nueva cae entera al final
+            8 => {
+                self.mix_fx_trans(a, 9, 0.4 + 0.6 * t as f32);
+                self.mix.platos[a].k.filtro = 0.75 * (t as f32).powi(2);
+                if en_ultimo && largo - u <= 1.0 {
+                    self.mix_fx_trans(a, 0, 0.6);
+                }
+            }
+            // freno: la nueva sube hasta el medio sin graves; al final la que sale se frena
+            9 => {
+                self.mix.mezcla.cruce = cruce(0.5 * suave(antes_del_ultimo));
+                graves_al_final(self);
             }
             // corte: entra de golpe; la que sale suena un tiempo más con eco (sin graves) y se calla
             _ => {
-                self.mix.platos[a].k.fx[0] = true;
-                self.mix.platos[a].k.fx_cant[0] = 0.75;
+                self.mix_fx_trans(a, 0, 0.75);
                 self.mix.platos[a].k.eq[0] = -26.0;
                 self.mix.mezcla.cruce = cruce(0.5);
             }
         }
         if t >= 1.0 {
-            // terminó: la nueva queda sola y como estaba; la que salió se para (su eco sigue sonando)
-            // (con eco el crossfader queda al medio un rato para que se oiga la cola)
-            if tr.estilo < 2 {
-                self.mix.mezcla.cruce = lado(b);
+            // terminó: la nueva queda sola y como estaba; la que salió se para (su cola sigue sonando)
+            // (con cola el crossfader queda al medio un rato para que se oiga)
+            self.mix_transicion_quitar_bucle(&tr);
+            self.mix.mezcla.cruce = if con_cola(tr.estilo) { cruce(0.5) } else { lado_de(b) };
+            if tr.estilo == 8 {
+                // subida: la nueva cae entera; la que sale queda un instante con su eco de fondo
+                self.mix.mezcla.cruce = cruce(0.75);
+                self.mix.platos[a].k.fx[9] = false;
             }
             restaurar(&mut self.mix.platos[b].k, &k0b);
-            if self.mix_sonando(a) {
-                dj::enviar(DjCmd::Tocar { p: a, on: false });
+            if sonando_a {
+                if tr.estilo == 9 {
+                    dj::enviar(DjCmd::Frenar { p: a });
+                } else {
+                    dj::enviar(DjCmd::Tocar { p: a, on: false });
+                }
             }
             if let Some(x) = self.mix.transicion.as_mut() {
                 x.fin = Some(ahora);
+                x.etapa = None;
             }
             self.msg = format!("Transición lista: suena el plato {}.", if b == 0 { "A" } else { "B" });
         }
@@ -795,6 +969,18 @@ impl StudioApp {
         self.mix_pedir_cargar(p, PathBuf::from(RUTA_MI_CANCION));
     }
 
+    /// Tu canción cambió en el estudio: se prepara otra vez y sigue desde donde iba.
+    pub(super) fn mix_actualizar_mi_cancion(&mut self, p: usize) {
+        if self.mix.preparando.is_some() || self.mix.platos[p].cargando.is_some() {
+            return;
+        }
+        let d = &self.mix.platos[p];
+        let guardado = (self.mix_sonando(p), d.k.tempo, d.cues);
+        self.mix.platos[p].ir_al_cargar = Some(self.mix_pos(p));
+        self.mix.platos[p].al_actualizar = Some(guardado);
+        self.mix_preparar_mi_cancion(p);
+    }
+
     fn mix_preparar_mi_cancion(&mut self, p: usize) {
         if let Some(t) = &self.mix.platos[p].pista {
             self.mix.platos[p].anterior = Some((t.ruta.clone(), self.mix_pos(p)));
@@ -827,6 +1013,8 @@ impl StudioApp {
         self.msg = format!("Preparando «{nombre}» para el plato {}…", if p == 0 { "A" } else { "B" });
         self.mix.platos[p].cargando = Some((rx, nombre, PathBuf::from(RUTA_MI_CANCION)));
         self.mix.preparando = Some((p, av));
+        self.mix.huella_mi_cancion[p] = Some(self.mix_huella_proyecto());
+        self.mix.mi_cancion_cambio[p] = false;
     }
 
     /// Lleva al estudio lo que hay en un plato: el bucle puesto (o la canción entera), toda o solo
@@ -848,7 +1036,12 @@ impl StudioApp {
             return;
         }
         let ch = fuente.ch;
-        let buf = Buf { ch, sr: fuente.sr, data: fuente.data[fa * ch..fz * ch].to_vec() };
+        // la canción entera se corre con silencio al principio para que su primer golpe caiga
+        // justo en un compás de la Playlist (con un bucle no hace falta: ya empieza en un tiempo)
+        let relleno = if bucle.is_none() && t.an.bpm > 0.0 { silencio_hasta_compas(t.an.primer_beat, t.an.bpm) } else { 0.0 };
+        let mut data = vec![0.0f32; (relleno * fuente.sr as f64) as usize * ch];
+        data.extend_from_slice(&fuente.data[fa * ch..fz * ch]);
+        let buf = Buf { ch, sr: fuente.sr, data };
         let que = parte.map(|i| dj::PARTES[i]).unwrap_or("");
         let base = if que.is_empty() { t.nombre.clone() } else { format!("{} ({que})", t.nombre) };
         let base: String = base.chars().take(40).collect();
@@ -931,6 +1124,105 @@ impl StudioApp {
                 self.msg = format!("No se pudo guardar el audio: {e}");
                 None
             }
+        }
+    }
+
+    /// Guarda la biblioteca de canciones (si cambió).
+    pub(super) fn mix_guardar_biblio(&mut self) {
+        let dir = self.plat.data_dir.clone();
+        if let Some(b) = self.mix.biblio.as_mut() {
+            b.guardar(&dir);
+        }
+    }
+
+    /// BPM, tonalidad y duración de una canción: de esta sesión o de la biblioteca.
+    pub(super) fn mix_info(&self, ruta: &std::path::Path) -> Option<(f32, String, f64)> {
+        self.mix.info.get(ruta).cloned().or_else(|| self.mix.biblio.as_ref()?.ficha(ruta).map(|f| (f.bpm, f.tono.clone(), f.dur)))
+    }
+
+    /// Analiza en segundo plano las canciones de la carpeta que todavía no se conocen.
+    pub(super) fn mix_analizar_carpeta(&mut self, carpeta: &std::path::Path, rutas: Vec<PathBuf>) {
+        if self.mix.analizador.as_ref().is_some_and(|a| a.carpeta == carpeta) {
+            return;
+        }
+        let faltan: Vec<PathBuf> = rutas.into_iter().filter(|r| self.mix_info(r).is_none()).collect();
+        self.mix.analizador = (!faltan.is_empty()).then(|| crate::biblioteca::analizar_en_fondo(carpeta.to_path_buf(), faltan));
+    }
+
+    /// Lo que va saliendo del análisis en segundo plano entra a la lista y a la biblioteca.
+    fn mix_paso_biblio(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.mix.analizador.as_mut() else { return };
+        let mut nuevas = Vec::new();
+        let mut termino = false;
+        loop {
+            match a.rx.try_recv() {
+                Ok(r) => nuevas.push(r),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    termino = true;
+                    break;
+                }
+            }
+        }
+        a.hechas += nuevas.len();
+        let guardar = termino || (!nuevas.is_empty() && a.hechas % 10 == 0);
+        for r in nuevas {
+            if let Some(b) = self.mix.biblio.as_mut() {
+                b.anotar(&r.ruta, r.bpm, &r.tono, r.dur);
+            }
+            self.mix.info.insert(r.ruta, (r.bpm, r.tono, r.dur));
+        }
+        if termino {
+            self.mix.analizador = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if guardar {
+            self.mix_guardar_biblio();
+        }
+    }
+
+    /// Avance del análisis de la carpeta: (hechas, total), si hay uno en curso.
+    pub(super) fn mix_analisis_avance(&self) -> Option<(usize, usize)> {
+        self.mix.analizador.as_ref().map(|a| (a.hechas, a.total))
+    }
+
+    /// Huella de tu proyecto: cambia cuando cambia cualquier cosa de la canción.
+    fn mix_huella_proyecto(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        // lo que no cambia cómo suena la canción (nombre, letra, notas, bucle de la Playlist) no cuenta
+        let mut p = self.p.clone();
+        p.name.clear();
+        p.letras.clear();
+        p.letra.clear();
+        p.karaoke.clear();
+        p.loop_pasos = None;
+        p.loop_on = false;
+        p.punch = false;
+        p.loop_a = 0;
+        p.loop_b = 0;
+        serde_json::to_vec(&p).unwrap_or_default().hash(&mut h);
+        h.finish()
+    }
+
+    /// Cada segundo y medio se mira si tu canción cambió en el estudio desde que se preparó para
+    /// un plato; si cambió, el plato lo avisa y ofrece prepararla otra vez.
+    fn mix_revisar_mi_cancion(&mut self, ctx: &egui::Context) {
+        let con_mi_cancion: Vec<usize> = (0..2)
+            .filter(|&p| self.mix.platos[p].cargando.is_none() && self.mix.platos[p].pista.as_ref().is_some_and(|t| t.ruta.as_os_str() == RUTA_MI_CANCION))
+            .collect();
+        if con_mi_cancion.is_empty() {
+            return;
+        }
+        let ahora = ctx.input(|i| i.time);
+        if ahora - self.mix.revisado_t < 1.5 {
+            return;
+        }
+        self.mix.revisado_t = ahora;
+        let h = self.mix_huella_proyecto();
+        for p in con_mi_cancion {
+            self.mix.mi_cancion_cambio[p] = self.mix.huella_mi_cancion[p].is_some_and(|x| x != h);
         }
     }
 
@@ -1021,10 +1313,27 @@ impl StudioApp {
                         d.separando = None;
                         self.msg = format!("«{nombre}» en el plato {} · {:.1} BPM · {}", if p == 0 { "A" } else { "B" }, an.bpm, an.tono);
                         let cue = self.mix.platos[p].ir_al_cargar.take().unwrap_or(an.primer_beat);
+                        // tu canción actualizada sigue como estaba: sonando, a la misma velocidad y con sus cues
+                        let seguir = self.mix.platos[p].al_actualizar.take();
+                        if let Some((_, tempo, cues)) = seguir {
+                            let d = &mut self.mix.platos[p];
+                            d.k.tempo = tempo;
+                            d.cues = cues;
+                            d.k_env = None;
+                        }
                         self.mix.info.insert(ruta.clone(), (an.bpm, an.tono.clone(), dur));
+                        if ruta.as_os_str() != RUTA_MI_CANCION {
+                            if let Some(b) = self.mix.biblio.as_mut() {
+                                b.anotar(&ruta, an.bpm, &an.tono, dur);
+                            }
+                            self.mix_guardar_biblio();
+                        }
                         let d = &mut self.mix.platos[p];
                         d.pista = Some(Pista { nombre, ruta, buf, an, dur });
                         dj::enviar(DjCmd::Ir { p, s: cue });
+                        if seguir.is_some_and(|(sonaba, _, _)| sonaba) {
+                            dj::enviar(DjCmd::Tocar { p, on: true });
+                        }
                     }
                     Err(e) => self.msg = format!("No se pudo abrir «{nombre}»: {e}"),
                 }
@@ -1132,6 +1441,8 @@ impl StudioApp {
                 None => self.msg = format!("Mezcla grabada en {}", ruta.display()),
             }
         }
+        self.mix_paso_biblio(ctx);
+        self.mix_revisar_mi_cancion(ctx);
         // tu canción del estudio lista para un plato
         if let Some((_, av)) = &self.mix.preparando {
             if (0..2).all(|p| self.mix.platos[p].cargando.is_none()) {
@@ -1328,4 +1639,21 @@ fn chrono_simple() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y}-{m:02}-{d:02} {:02}.{:02}.{:02}", seg / 3600, seg % 3600 / 60, seg % 60)
+}
+#[cfg(test)]
+mod pruebas {
+    use super::silencio_hasta_compas;
+
+    #[test]
+    fn el_primer_golpe_cae_en_un_compas() {
+        // 120 BPM: un compás de 4 tiempos dura 2 s
+        assert_eq!(silencio_hasta_compas(0.0, 120.0), 0.0);
+        assert!((silencio_hasta_compas(0.5, 120.0) - 1.5).abs() < 1e-9);
+        assert!((silencio_hasta_compas(2.5, 120.0) - 1.5).abs() < 1e-9);
+        assert_eq!(silencio_hasta_compas(4.0, 120.0), 0.0);
+        // con el silencio puesto, el golpe queda justo en un compás
+        let s = silencio_hasta_compas(0.37, 97.0);
+        let compas = 4.0 * 60.0 / 97.0;
+        assert!(((0.37 + s) / compas - ((0.37 + s) / compas).round()).abs() < 1e-9);
+    }
 }

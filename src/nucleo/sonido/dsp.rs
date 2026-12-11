@@ -196,6 +196,8 @@ pub struct Voice {
     exf: [f32; 2],
     /// volumen extra de la voz (el del piano para tocar en vivo; 1 = sin cambio)
     pub gain: f32,
+    /// voz del Laboratorio de sonido y cuánto sigue sonando al soltarla
+    lab: Option<Box<(crate::modular::VozLab, f32)>>,
 }
 
 /// Reproducción de un archivo (NN Sampler y clips de audio).
@@ -243,7 +245,7 @@ impl Voice {
             Inst::Pad => (Biquad::new(FType::Low, 500.0, 0.5, 0.0, sr), Biquad::default(), len.max(0.2) + 0.75),
             Inst::Bass => (Biquad::new(FType::Low, 320.0, 0.7, 0.0, sr), Biquad::default(), len.max(0.08)),
             Inst::Bell => (Biquad::default(), Biquad::default(), 1.2),
-            Inst::Synth | Inst::Vocal | Inst::Sampler | Inst::Audio | Inst::Plugin | Inst::Banco => (Biquad::default(), Biquad::default(), len.max(0.05)),
+            Inst::Synth | Inst::Vocal | Inst::Sampler | Inst::Audio | Inst::Plugin | Inst::Banco | Inst::Lab => (Biquad::default(), Biquad::default(), len.max(0.05)),
             Inst::Tom => (Biquad::new(FType::Band, 2500.0, 0.8, 0.0, sr), Biquad::default(), 0.45 * d + 0.05),
             Inst::Conga => (Biquad::new(FType::Band, 3000.0, 1.0, 0.0, sr), Biquad::default(), 0.22 * d + 0.03),
             Inst::Cowbell => (Biquad::new(FType::Band, 900.0 * k, 2.0, 0.0, sr), Biquad::default(), 0.35 * d + 0.03),
@@ -254,7 +256,7 @@ impl Voice {
             Inst::Crash => (Biquad::new(FType::High, (4200.0 * k).min(15000.0), 0.7, 0.0, sr), Biquad::new(FType::Band, 3300.0 * k, 0.6, 0.0, sr), 2.0 * d + 0.1),
         };
         let note = m.round().clamp(0.0, 127.0) as u8;
-        Voice { ch, kind, delay, t: 0.0, end, vel, freq: mtof(m), k, d, len, ph: [0.0; 4], f1, f2, rng, m, wave: None, sample: None, spos: 0.0, srate: 1.0, done: false, note, held: false, smp: None, pan: 0.0, clip: None, ex: [1.0; 2], exf: [0.0; 2], gain: 1.0 }
+        Voice { ch, kind, delay, t: 0.0, end, vel, freq: mtof(m), k, d, len, ph: [0.0; 4], f1, f2, rng, m, wave: None, sample: None, spos: 0.0, srate: 1.0, done: false, note, held: false, smp: None, pan: 0.0, clip: None, ex: [1.0; 2], exf: [0.0; 2], gain: 1.0, lab: None }
     }
 
     /// Voz que reproduce un archivo. `len` = duración de la nota (s); `max_t` = tope (s).
@@ -289,6 +291,11 @@ impl Voice {
                 if let Some(w) = &self.wave {
                     self.end = self.end.min(w.end_time(t));
                 }
+            }
+            Inst::Lab => {
+                self.len = self.len.min(t);
+                let cola = self.lab.as_ref().map(|b| b.1).unwrap_or(0.02);
+                self.end = self.end.min(t + cola);
             }
             _ => {
                 let r = self.smp.as_ref().map(|s| s.rel.max(0.004)).unwrap_or(0.01);
@@ -381,6 +388,15 @@ impl Voice {
         }
         v.end = w.end_time(len.max(0.02));
         v.wave = Some(w);
+        v
+    }
+
+    /// Voz del Laboratorio de sonido.
+    pub fn lab(ch: usize, delay: u32, vel: f32, m: f32, len: f32, p: &crate::modular::Parche, seed: u32, sr: f32) -> Voice {
+        let mut v = Voice::new(ch, Inst::Lab, delay, vel, m, len, 0.0, 1.0, seed, sr);
+        let cola = p.cola();
+        v.end = len.max(0.01) + cola;
+        v.lab = Some(Box::new((crate::modular::VozLab::new(p, m, vel, seed, sr), cola)));
         v
     }
 
@@ -561,6 +577,14 @@ impl Voice {
                 Some(w) => w.next(t, self.len, self.m, v, sr),
                 None => 0.0,
             },
+            Inst::Lab => {
+                let (len, end) = (self.len, self.end);
+                match &mut self.lab {
+                    // fundidos de 2 ms al empezar y al terminar: sin clics
+                    Some(b) => b.0.next(t, len) * (t / 0.002).min(1.0) * ((end - t) / 0.004).clamp(0.0, 1.0),
+                    None => 0.0,
+                }
+            }
             Inst::Vocal => {
                 let Some(d) = &self.sample else { return 0.0 };
                 let i = self.spos as usize;

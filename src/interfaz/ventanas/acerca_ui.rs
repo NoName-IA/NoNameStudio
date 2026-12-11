@@ -2,7 +2,7 @@
 //! Se abre tocando el logo de la barra de arriba o desde Archivo > «Acerca de NoName Studio».
 use super::*;
 
-const LICENCIA: &str = include_str!("../LICENSE");
+const LICENCIA: &str = include_str!("../../../LICENSE");
 
 impl StudioApp {
     pub(super) fn acerca_window(&mut self, ui: &mut Ui) {

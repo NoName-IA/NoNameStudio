@@ -275,6 +275,9 @@ impl StudioApp {
                     }
                     c.inst = inst;
                     c.gm = gm;
+                    if inst == Inst::Lab && c.lab.modulos.is_empty() {
+                        c.lab = crate::modular::Parche::fabrica(0);
+                    }
                 }
                 self.cambios = true;
                 self.msg = format!("Instrumento cambiado a «{}».", nombre(s));
