@@ -256,11 +256,7 @@ impl StudioApp {
             Some((prog, nivel, sala)) => self.cmd(Cmd::PianoReal { on: true, m, v, g: self.settings.piano_vol * nivel, prog, sala, corto: false }),
             None => self.cmd(Cmd::NoteOnVol { ch, m, v, g: self.settings.piano_vol }),
         }
-        if self.midi_rec && self.playing() && !self.song_mode {
-            if let Some(pos) = self.local_step() {
-                self.midi_held.insert(m, (ch, pos, v));
-            }
-        }
+        self.midi_record_start(ch, m, v);
         Some(m)
     }
 

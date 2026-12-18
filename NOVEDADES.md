@@ -6,6 +6,15 @@ se abre ya actualizada (ventana «Novedades») y también en el aviso de actuali
 Para sacar una versión: subir el número en `Cargo.toml`, escribir su sección aquí, armar el .exe y el
 APK en `dist/` (`tools\armar.ps1`) y hacer commit + push a main. Las apps instaladas la detectan solas.
 
+## 1.3.19
+
+### Grabar con la canción sonando
+- «Grabar MIDI» ahora también graba con la canción (Playlist) sonando, no solo con el patrón en bucle. Lo que tocas va al clip del patrón que está bajo el cabezal; si ahí no hay ninguno, se pone uno solo en la primera pista libre.
+- Vale para el Piano Roll, el teclado de la PC, un teclado MIDI y las teclas inteligentes.
+
+### Laboratorio de sonido
+- Nuevo botón «Grabar»: dale Play, toca el teclado del Laboratorio (o el de la PC) y las notas quedan escritas en el patrón, o en la playlist si suena la canción.
+
 ## 1.3.18
 
 ### Laboratorio de sonido (F6)

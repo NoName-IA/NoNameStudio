@@ -144,11 +144,7 @@ impl StudioApp {
             } else {
                 self.cmd(Cmd::NoteOn { ch: c.id, m, v });
             }
-            if self.midi_rec && self.playing() && !self.song_mode {
-                if let Some(pos) = self.local_step() {
-                    self.midi_held.insert(m, (c.id, pos, v));
-                }
-            }
+            self.midi_record_start(c.id, m, v);
         }
         self.teclas_int.canal = c.id;
         self.teclas_int.sonando.push((origen, notas));

@@ -242,10 +242,15 @@ impl StudioApp {
             if !self.lab.sonando.contains(&m) {
                 self.lab.sonando.push(m);
                 self.cmd(Cmd::NoteOn { ch: id, m, v: 0.85 });
+                // con «Grabar» prendido y sonando, la nota se escribe en el patrón (o en la playlist)
+                self.midi_record_start(id, m, 0.85);
             }
         } else if let Some(i) = self.lab.sonando.iter().position(|x| *x == m) {
             self.lab.sonando.remove(i);
             self.cmd(Cmd::NoteOff { ch: id, m });
+            if let Some((c, start, v)) = self.midi_held.remove(&m) {
+                self.midi_record_note(c, m, start, v);
+            }
         }
     }
 
@@ -401,6 +406,11 @@ impl StudioApp {
                             c.name = nombre;
                         }
                         self.send();
+                    }
+                    let mr = self.midi_rec;
+                    if ui.add(egui::Button::selectable(mr, if mr { "Grabando" } else { "Grabar" })).on_hover_text("Dale Play y toca: lo que toques se escribe en el patrón elegido, o en la playlist si suena la canción").clicked() {
+                        self.midi_rec = !mr;
+                        self.sel_ch = id;
                     }
                     if ui.button("Abrir en el Piano Roll").on_hover_text("Escribe notas para este instrumento").clicked() {
                         self.alternar_lab();

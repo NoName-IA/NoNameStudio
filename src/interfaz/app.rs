@@ -3340,7 +3340,7 @@ impl StudioApp {
                     ui.end_row();
                 }
                 let mr = self.midi_rec;
-                if ui.add(egui::Button::selectable(mr, if mr { "Grabando MIDI" } else { "Grabar MIDI" })).on_hover_text("Con el patrón sonando, lo que toques en el teclado MIDI se escribe aquí").clicked() {
+                if ui.add(egui::Button::selectable(mr, if mr { "Grabando MIDI" } else { "Grabar MIDI" })).on_hover_text("Dale Play y toca: lo que toques se escribe aquí; con la canción sonando, va al clip de la playlist que está bajo el cabezal").clicked() {
                     self.grabar_midi_alternar();
                 }
                 self.teclado_pc_boton(ui, 0.0);

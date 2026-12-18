@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "noname_studio"
-version = "1.3.18"
+version = "1.3.19"
 edition = "2021"
 description = "NoName Studio â€” estudio de producciÃ³n musical"
 

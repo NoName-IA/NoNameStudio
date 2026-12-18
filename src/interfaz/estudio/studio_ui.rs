@@ -4528,11 +4528,7 @@ impl StudioApp {
                     } else {
                         self.cmd(Cmd::NoteOn { ch: c.id, m, v });
                     }
-                    if self.midi_rec && self.playing() && !self.song_mode {
-                        if let Some(pos) = self.local_step() {
-                            self.midi_held.insert(m, (c.id, pos, v));
-                        }
-                    }
+                    self.midi_record_start(c.id, m, v);
                 }
                 midi::Live::Off(m) => {
                     self.cmd(Cmd::NoteOff { ch: c.id, m });
@@ -4554,10 +4550,52 @@ impl StudioApp {
         }
     }
 
+    /// Empieza a grabar una nota tocada en vivo (Piano Roll, teclado MIDI, teclas inteligentes,
+    /// Laboratorio). Con la canción sonando se graba en el clip del patrón que está bajo el cabezal;
+    /// si no hay ninguno, se pone uno en una pista libre de la playlist.
+    pub(super) fn midi_record_start(&mut self, ch: u32, m: u8, v: f32) {
+        if !self.midi_rec || !self.playing() {
+            return;
+        }
+        if self.song_mode && self.local_step().is_none() {
+            self.clip_para_grabar();
+        }
+        if let Some(pos) = self.local_step() {
+            self.midi_held.insert(m, (ch, pos, v));
+        }
+    }
+
+    /// Pone el patrón elegido en la playlist, en el compás del cabezal y en la primera pista libre,
+    /// para grabar ahí lo que se toca con la canción sonando.
+    fn clip_para_grabar(&mut self) {
+        let pos = self.pos_suave().max(0.0) as u32;
+        let pat = self.sel_pat;
+        let len = self.cur_pat().len_steps().max(1);
+        let mut inicio = pos / spb() * spb();
+        if pos - inicio >= len {
+            inicio = pos;
+        }
+        let choca = |a: u32, b: u32| a < inicio + len && inicio < b;
+        let p = &self.p;
+        let libre = |t: u32| {
+            !p.playlist.iter().any(|c| c.track == t && choca(c.inicio(), c.inicio() + p.pattern(c.pat).map_or(spb(), |x| x.len_steps())))
+                && !p.audio_clips.iter().any(|a| a.track == t && choca(a.start, a.start + a.len))
+                && !p.autos.iter().any(|a| a.track == t && choca(a.start, a.start + a.len))
+        };
+        let track = (0u32..).find(|t| libre(*t)).unwrap_or(0);
+        self.snap();
+        let mut c = Clip { track, bar: 0, pat, off: 0 };
+        c.poner_inicio(inicio);
+        self.p.playlist.push(c);
+        self.msg = format!("Grabando en la playlist: clip «{}» en el compás {}, pista {}.", self.cur_pat().name, inicio / spb() + 1, track + 1);
+        self.send();
+    }
+
     pub(super) fn midi_record_note(&mut self, ch: u32, m: u8, start: f64, v: f32) {
         let Some(c) = self.p.channel(ch).cloned() else { return };
         let len_steps = self.cur_pat().len_steps() as f64;
-        let end = self.local_step().unwrap_or(start);
+        // con la canción, si la nota pasó el final del clip, termina ahí
+        let end = self.local_step().unwrap_or(if self.song_mode { len_steps } else { start });
         let mut dur = end - start;
         if dur < 0.0 {
             dur += len_steps;
